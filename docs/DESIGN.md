@@ -11,8 +11,7 @@ Hail script and the Dataproc submitter. Densify, VQSR and the compose steps are 
 `cpg-flow-seqr-loader`. Everything around them follows the conventions of `nf-align`.
 
 Terms are defined in [GLOSSARY.md](../GLOSSARY.md), [RISKS.md](RISKS.md) lists what may bite later.
-[PROCESS.md](PROCESS.md) walks through every step in plain language, with the reasons behind the complex ones, and
-[WORKFLOW.md](WORKFLOW.md) has diagrams of the same flow.
+[PROCESS.md](PROCESS.md) walks through every step in plain language, with the reasons behind the complex ones.
 
 ## Scope of a run
 
