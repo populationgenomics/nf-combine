@@ -315,7 +315,7 @@ process ANNOTATE_FRAGMENTS {
         name=\${vcf%.bgz}
         # counted by reading the records: neither Hail's nor GATK's tabix indexes hold count metadata, so
         # `bcftools index -n` gives 0 for both, and every fragment would be taken as empty
-        records=\$(bcftools view -H \$vcf | wc -l)
+        records=\$(bcftools view -H \$vcf | -wc -l)
         if [[ \$records != \$(bcftools view -H \$vqsr_vcf | wc -l) ]]; then
             echo "\$vcf and \$vqsr_vcf hold different numbers of records: the exports' partitions don't match" >&2
             exit 1
