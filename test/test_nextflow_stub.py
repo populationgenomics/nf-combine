@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(shutil.which('nextflow') is None, reason='nextfl
 
 MAIN_NF = Path(__file__).parents[1] / 'main.nf'
 SGS = ['CPG1', 'CPG2', 'CPG3']
-RUN_DIR = Path('combiner_samplesheets/local-test')
+RUN_DIR = Path('genome/combiner_samplesheets/local-test')
 
 
 def read_tsv(path: Path) -> list[dict]:
@@ -110,13 +110,13 @@ def task_output(tmp_path: Path, tasks: list[dict], process: str, name: str = '.c
 
 def vds_path(out: Path, refresh: list[str] | None = None) -> Path:
     """Where a run writes its VDS: named for its sheet, so for its SGs and refresh IDs."""
-    return out / 'vds' / 'genome' / f'{vds_name(SGS, refresh or [])}.vds'
+    return out / 'genome' / 'vds' / f'{vds_name(SGS, refresh or [])}.vds'
 
 
 def densify_dir(refresh: list[str] | None = None) -> str:
     """Where densifying the run's VDS writes: the temp bucket, named for the VDS."""
     name = vds_name(SGS, refresh or [])
-    return f'gs://cpg-ds-main-tmp/nf-combine/densify/{name}'
+    return f'gs://cpg-ds-main-tmp/genome/nf-combine/densify/{name}'
 
 
 def after(words: list[str], flag: str) -> str:
@@ -275,7 +275,7 @@ def test_real_commands_as_rendered(run, sheet, tmp_path):
         f'{vds}/reference_data/_SUCCESS', f'{vds}/variant_data/_SUCCESS',
     ]  # fmt: skip
     assert own[own.index('--fetch') + 1 : own.index('--fetch') + 3] == [
-        f'gs://cpg-ds-main-tmp/nf-combine/combine_reports/{name}.json', 'combine_report.json',
+        f'gs://cpg-ds-main-tmp/genome/nf-combine/combine_reports/{name}.json', 'combine_report.json',
     ]  # fmt: skip
     assert f'base_vds={base}' in own
     assert after(own, '--temp-bucket') == 'gs://cpg-ds-main-tmp'
@@ -285,7 +285,7 @@ def test_real_commands_as_rendered(run, sheet, tmp_path):
 
     assert after(hail, '--samplesheet') == f'{name}.tsv'
     assert str(Path(after(hail, '--out')).resolve()) == vds
-    assert after(hail, '--temp_dir') == 'gs://cpg-ds-main-tmp/nf-combine'
+    assert after(hail, '--temp_dir') == 'gs://cpg-ds-main-tmp/genome/nf-combine'
     assert after(hail, '--base_vds') == str(base)
     assert after(hail, '--refresh') == 'CPG3'
     assert after(hail, '--intervals').startswith('gs://cpg-common-main/rd_references/genome_combiner_intervals/')
@@ -368,7 +368,7 @@ def test_intervals_must_be_in_gcs(run):
 
 def dataset_vcf(out: Path, suffix: str = '') -> Path:
     """Where a run writes the ds dataset's VCF (suffix '_seqr': its seqr VCF), named for the VDS."""
-    return out / PROJECT / 'joint_vcf' / 'genome' / f'{vds_name(SGS, [])}{suffix}.vcf.bgz'
+    return out / PROJECT / 'genome' / 'joint_vcf' / f'{vds_name(SGS, [])}{suffix}.vcf.bgz'
 
 
 def test_a_vds_whose_dataset_vcfs_all_exist_is_not_densified(run, tmp_path):
@@ -382,8 +382,10 @@ def test_a_vds_whose_dataset_vcfs_all_exist_is_not_densified(run, tmp_path):
 
 
 def checkpoint_dir(out: Path) -> Path:
-    """Where the run's VDS's VQSR checkpoint is kept: <output_root>/<dataset>-tmp for local runs, named for the VDS."""
-    return out / f'{PROJECT}-tmp' / 'nf-combine' / 'vqsr' / vds_name(SGS, []) / 'annotated'
+    """Where the run's VDS's VQSR checkpoint is kept: <output_root>/<dataset>-tmp/genome for local runs, named for
+    the VDS.
+    """
+    return out / f'{PROJECT}-tmp' / 'genome' / 'nf-combine' / 'vqsr' / vds_name(SGS, []) / 'annotated'
 
 
 def write_checkpoint(out: Path, count: int = 3) -> list[Path]:
@@ -409,7 +411,7 @@ def test_a_vds_whose_vqsr_checkpoint_exists_is_split_not_densified(run, tmp_path
     assert len(task_names(tasks, 'COMPOSE_DATASET_VCF')) == 1
     assert not task_names(tasks, 'REHEADER_VCF')
     compose = task_output(tmp_path, tasks, 'COMPOSE_DATASET_VCF')
-    temp_dir = out / f'{PROJECT}-tmp' / 'nf-combine' / 'dataset_vcf' / vds_name(SGS, [])
+    temp_dir = out / f'{PROJECT}-tmp' / 'genome' / 'nf-combine' / 'dataset_vcf' / vds_name(SGS, [])
     assert f'would compose {len(fragments)} fragments of ds in {temp_dir}, to {dataset_vcf(out)}' in compose
 
 
@@ -561,7 +563,7 @@ def test_real_split_and_compose(run, sheet, tmp_path):
     assert len(task_names(tasks, 'SPLIT_DATASET_FRAGMENTS')) == 2
     assert len(task_names(tasks, 'COMPOSE_DATASET_VCF')) == 2
 
-    ds2_vcf = out / 'ds2' / 'joint_vcf' / 'genome' / f'{vds_name(SGS, [])}.vcf.bgz'
+    ds2_vcf = out / 'ds2' / 'genome' / 'joint_vcf' / f'{vds_name(SGS, [])}.vcf.bgz'
     outputs = [
         (dataset_vcf(out), ['CPG1', 'CPG2'], ['CPG1', 'CPG2']),
         (dataset_vcf(out, '_seqr'), ['CPG1', 'CPG2'], ['CPG1-EXT', 'CPG2-EXT']),
@@ -590,7 +592,7 @@ def test_real_split_and_compose(run, sheet, tmp_path):
         assert 'AC=99;AN=999' in whole
 
     # the empty dataset fragments weren't uploaded, and nothing but small text files is left in the work directories
-    fragment_dir = out / f'{PROJECT}-tmp' / 'nf-combine' / 'dataset_vcf' / vds_name(SGS, []) / 'fragments'
+    fragment_dir = out / f'{PROJECT}-tmp' / 'genome' / 'nf-combine' / 'dataset_vcf' / vds_name(SGS, []) / 'fragments'
     assert sorted(path.name for path in fragment_dir.iterdir()) == [
         'part-00000-cccc.vcf.bgz', 'part-00000-cccc.vcf.bgz.tbi',
         'part-00002-cccc.vcf.bgz', 'part-00002-cccc.vcf.bgz.tbi',

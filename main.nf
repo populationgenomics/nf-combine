@@ -102,7 +102,7 @@ def tempBucket() {
 }
 
 def tempRoot() {
-    "${tempBucket()}/nf-combine"
+    "${tempBucket()}/${params.sequencing_type}/nf-combine"
 }
 
 // a dataset's bucket, or <output_root>/<dataset> for local runs: where its VCFs go, and the base of its temp bucket
@@ -110,9 +110,10 @@ def datasetBucketOf(dataset) {
     params.output_root ? "${uriOf(file(params.output_root))}/${dataset}" : bucketOf(dataset)
 }
 
-// a dataset's temp bucket's root for the pipeline's files, or <output_root>/<dataset>-tmp/nf-combine for local runs
+// a dataset's temp bucket's root for the pipeline's files, or <output_root>/<dataset>-tmp/<sequencing_type>/nf-combine
+// for local runs
 def datasetTempRootOf(dataset) {
-    "${datasetBucketOf(dataset)}-tmp/nf-combine"
+    "${datasetBucketOf(dataset)}-tmp/${params.sequencing_type}/nf-combine"
 }
 
 /*
@@ -132,7 +133,7 @@ def vqsrCheckpoint(name) {
 
 // per-run records: the sample sheet, the cluster and job, and what the combine added and removed
 def runDir() {
-    "${datasetRoot()}/combiner_samplesheets/${params.arGuid}"
+    "${datasetRoot()}/${params.sequencing_type}/combiner_samplesheets/${params.arGuid}"
 }
 
 // a dataset's Metamist project, at the run's access level
@@ -230,7 +231,7 @@ def checkSeqrParticipants(sheet) {
  */
 def planCombine(sheet, discovered_base, registered, refresh, force) {
     // the sheet is named for the VDS it makes: <hash of SG and refresh IDs>_<SG count>.tsv
-    def output = "${datasetRoot()}/vds/${params.sequencing_type}/${sheet.baseName}.vds"
+    def output = "${datasetRoot()}/${params.sequencing_type}/vds/${sheet.baseName}.vds"
 
     // a supplied --base_vds is the user's to check; force always makes a fresh build
     def base_vds = force ? null : (params.base_vds ?: discovered_base)
@@ -327,7 +328,7 @@ def planDatasetVcfs(sheet) {
     def by_dataset = sheet.splitCsv(header: true, sep: '\t').groupBy { row -> row.dataset }
     by_dataset.collect { dataset, rows ->
         def root = datasetBucketOf(dataset)
-        def output = "${root}/joint_vcf/${params.sequencing_type}/${vds}.vcf.bgz"
+        def output = "${root}/${params.sequencing_type}/joint_vcf/${vds}.vcf.bgz"
         def temp_dir = "${datasetTempRootOf(dataset)}/dataset_vcf/${vds}"
         def done = file(output).exists()
         def plan = [
@@ -344,7 +345,7 @@ def planDatasetVcfs(sheet) {
             fragment_dir: "${temp_dir}/fragments",
         ]
         if (dataset in seqrDatasets()) {
-            def seqr_output = "${root}/joint_vcf/${params.sequencing_type}/${vds}_seqr.vcf.bgz"
+            def seqr_output = "${root}/${params.sequencing_type}/joint_vcf/${vds}_seqr.vcf.bgz"
             def seqr_done = file("${seqr_output}.tbi").exists()
             plan += [
                 seqr_output: seqr_output,

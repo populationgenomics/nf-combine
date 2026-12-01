@@ -39,7 +39,7 @@ how a later run knows the work is already done.
 
 ## 3. Plan the combine (`planCombine`)
 
-This step works out the output path (`<dataset bucket>/vds/<seq type>/<name>.vds`) and which base VDS to build on.
+This step works out the output path (`<dataset bucket>/<seq type>/vds/<name>.vds`) and which base VDS to build on.
 With `--force` there is no base, a supplied `--base_vds` is used next, and the discovered one otherwise.
 
 - If the VDS is already complete, the combine is skipped and the run goes straight to densifying.
@@ -126,8 +126,8 @@ This step runs on every densified VDS when `--vqsr` is set. VQSR is GATK's
 machine-learning filter. It learns what real variants look like from trusted reference sets, then scores and filters
 every site. Its result is the **VQSR checkpoint**: the annotated fragments, which hold every sample's genotypes with
 VQSR's filters and annotations, each a complete VCF with its own header, in
-`<temp bucket>/nf-combine/vqsr/<name>/annotated/` (`<output_root>/<dataset>-tmp/nf-combine/...` for local runs), and a
-manifest listing them in genomic order, `manifest.txt`, beside them.
+`<temp bucket>/<seq type>/nf-combine/vqsr/<name>/annotated/` (`<output_root>/<dataset>-tmp/<seq type>/nf-combine/...`
+for local runs), and a manifest listing them in genomic order, `manifest.txt`, beside them.
 
 *Why it's kept, and why in the temp bucket:* it's the point a run resumes from. A later run that finds it skips
 densifying and VQSR, and only splits the missing dataset and seqr VCFs from it. It's large, so it's left to the temp
@@ -174,7 +174,7 @@ VM with twice that file's size in disk. See [ADR 0001](adr/0001-dataset-vcfs-com
 ## 7. One VCF per dataset (`SPLIT_DATASET_FRAGMENTS`, `COMPOSE_DATASET_VCF`)
 
 A plan is made for each dataset in the sample sheet. It covers that dataset's SGs and the output path
-`<dataset bucket>/joint_vcf/<seq type>/<name>.vcf.bgz`. Datasets whose VCF (and seqr VCF, if they get one) already
+`<dataset bucket>/<seq type>/joint_vcf/<name>.vcf.bgz`. Datasets whose VCF (and seqr VCF, if they get one) already
 exist are skipped. The rest are split from the VQSR checkpoint, whether this run made it or an earlier one did.
 Without `--vqsr`, no dataset VCFs are split, even from an existing VQSR checkpoint. The only VCF made is a missing
 seqr VCF beside an existing dataset VCF, by `REHEADER_VCF` (step 8).
@@ -184,8 +184,9 @@ seqr VCF beside an existing dataset VCF, by `REHEADER_VCF` (step 8).
    scratch folder on its own disk, and splits it with one `bcftools +split` pass into a dataset fragment for each
    dataset being made. Each dataset fragment keeps only the dataset's SGs, and the sites where at least one of them has
    a non-reference allele, and is indexed as it's written. Its header and end-of-file marker are cut off, and the rest
-   is streamed into the dataset's temp bucket (`gs://cpg-<dataset>-<main|test>-tmp/nf-combine/dataset_vcf/<name>/`),
-   with its index beside it. Dataset fragments with no records aren't uploaded.
+   is streamed into the dataset's temp bucket
+   (`gs://cpg-<dataset>-<main|test>-tmp/<seq type>/nf-combine/dataset_vcf/<name>/`), with its index beside it.
+   Dataset fragments with no records aren't uploaded.
    *Why one task per chunk, not per dataset:* each annotated fragment is read once, for every dataset at once, rather
    than once per dataset.
    *Why `GT~"[1-9]"`:* it keeps a site if any of the dataset's genotypes has an alternate allele, as
@@ -216,7 +217,7 @@ seqr VCF beside an existing dataset VCF, by `REHEADER_VCF` (step 8).
 ## 8. seqr VCFs
 
 Only for the datasets listed in `seqr_vcf`. Each one's VCF is written a second time, beside the first, as
-`<dataset bucket>/joint_vcf/<seq type>/<name>_seqr.vcf.bgz`. It has the same rows, but each sample is named by its
+`<dataset bucket>/<seq type>/joint_vcf/<name>_seqr.vcf.bgz`. It has the same rows, but each sample is named by its
 participant's primary external ID (the sample sheet's `participant` column) rather than its SG ID. Datasets whose
 seqr VCF index already exists are skipped.
 
@@ -238,7 +239,7 @@ before any cluster starts. A dataset listed in `seqr_vcf` with no SGs in the she
 
 ## Run records
 
-Each run writes `combiner_samplesheets/<ar-guid>/` in the dataset bucket. It holds:
+Each run writes `<seq type>/combiner_samplesheets/<ar-guid>/` in the dataset bucket. It holds:
 
 - the sample sheet
 - the cluster and job details
