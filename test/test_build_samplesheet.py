@@ -145,6 +145,8 @@ def test_main_writes_the_sheet_and_vds_lists(monkeypatch):
         assert [row['sg_id'] for row in csv.DictReader(handle, delimiter='\t')] == ['CPG1', 'CPG2']
     with open('base_vds.txt') as handle:
         assert handle.read() == 'gs://b/one.vds\n'
+    with open('registered_vds.txt') as handle:
+        assert handle.read() == 'gs://b/one.vds\ngs://b/two.vds\n'
 
 
 def test_main_writes_an_empty_base_when_there_is_none(monkeypatch):
@@ -152,6 +154,8 @@ def test_main_writes_an_empty_base_when_there_is_none(monkeypatch):
     monkeypatch.setattr(build_samplesheet, 'query', lambda _query, variables: response)  # noqa: ARG005
     build_samplesheet.main(PROJECT, 'genome', ['COH1'], [])
     with open('base_vds.txt') as handle:
+        assert handle.read() == ''
+    with open('registered_vds.txt') as handle:
         assert handle.read() == ''
 
 

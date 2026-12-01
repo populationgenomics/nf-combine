@@ -50,13 +50,14 @@ def sheet(tmp_path) -> Path:
 def run(tmp_path, sheet):
     """
     Run main.nf for --cohorts, by default in stub mode; returns (result, output_root, trace rows).
-    BUILD_SAMPLESHEET's stub copies a sheet (named for its VDS), and a base VDS, from a fixtures directory, as
-    if Metamist had returned them.
+    BUILD_SAMPLESHEET's stub copies a sheet (named for its VDS), a base VDS and the registered VDSs, from a fixtures
+    directory, as if Metamist had returned them.
     """
 
     def _run(
         *args: str,
         base: str = '',
+        registered: tuple = (),
         refresh: tuple = (),
         inputs: tuple = ('--cohorts', 'COH1,COH2'),
         stub: bool = True,
@@ -68,6 +69,7 @@ def run(tmp_path, sheet):
         if refresh:
             args = ('--refresh', ','.join(refresh), *args)
         (fixtures / 'base_vds.txt').write_text(f'{base}\n' if base else '')
+        (fixtures / 'registered_vds.txt').write_text(''.join(f'{path}\n' for path in registered))
         config = tmp_path / 'fixtures.config'
         config.write_text(f"process {{\n    withName: 'BUILD_SAMPLESHEET' {{ ext.fixtures = '{fixtures}' }}\n}}\n")
 
@@ -177,6 +179,25 @@ def test_an_existing_vds_is_densified_without_combining(run):
     result, out, tasks = run()
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'already exists and is registered' in result.stderr
+    assert not task_names(tasks, 'COMBINE')
+    assert len(task_names(tasks, 'DENSIFY')) == 1
+
+
+def test_an_existing_unregistered_vds_fails_the_run(run):
+    _result, out, _tasks = run()
+    touch(vds_path(out) / 'variant_data' / '_SUCCESS')
+    result, out, tasks = run('--register', 'true', registered=('gs://b/other.vds',))
+    assert result.returncode != 0
+    assert "exists, but isn't registered in ds" in result.stdout + result.stderr
+    assert not task_names(tasks, 'COMBINE')
+    assert not task_names(tasks, 'DENSIFY')
+
+
+def test_an_existing_registered_vds_is_densified_without_combining(run):
+    _result, out, _tasks = run()
+    touch(vds_path(out) / 'variant_data' / '_SUCCESS')
+    result, out, tasks = run('--register', 'true', registered=(str(vds_path(out)),))
+    assert result.returncode == 0, result.stdout + result.stderr
     assert not task_names(tasks, 'COMBINE')
     assert len(task_names(tasks, 'DENSIFY')) == 1
 
@@ -411,7 +432,7 @@ def test_real_subset_commands_as_rendered(run, sheet, tmp_path):
     touch(vqsr_vcf(out))
     log = 'echo "$(basename "$0") $*" >> calls.log'
     fakes = {
-        'build_samplesheet.py': f'cp {sheet} {vds_name(SGS, [])}.tsv; touch base_vds.txt',
+        'build_samplesheet.py': f'cp {sheet} {vds_name(SGS, [])}.tsv; touch base_vds.txt registered_vds.txt',
         'submit_hail.py': NO_DATAPROC,
         # the dataset's directory doesn't exist yet
         'gcloud': f'{log}\nif [[ $2 == cp ]]; then mkdir -p "$(dirname "$4")"; touch "$4"; fi',
@@ -510,7 +531,7 @@ def test_real_reheader_commands_as_rendered(run, sheet, tmp_path):
     touch(dataset_vcf(out))
     log = 'echo "$(basename "$0") $*" >> calls.log'
     fakes = {
-        'build_samplesheet.py': f'cp {sheet} {vds_name(SGS, [])}.tsv; touch base_vds.txt',
+        'build_samplesheet.py': f'cp {sheet} {vds_name(SGS, [])}.tsv; touch base_vds.txt registered_vds.txt',
         'submit_hail.py': NO_DATAPROC,
         'gcloud': f'{log}\nif [[ $2 == cp ]]; then touch "$4"; fi',
         'bcftools': f"{log}\nif [[ $1 == query ]]; then printf '%s\\n' CPG1-EXT CPG2-EXT CPG3-EXT; fi",

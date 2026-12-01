@@ -11,7 +11,7 @@ process BUILD_SAMPLESHEET {
     val run_dir // only read by publishDir (conf/base.config)
 
     output:
-    tuple path('*.tsv'), path('base_vds.txt')
+    tuple path('*.tsv'), path('base_vds.txt'), path('registered_vds.txt')
 
     script:
     def refresh_ids = refresh ? "--refresh ${refresh.join(' ')}" : ''
@@ -22,18 +22,18 @@ process BUILD_SAMPLESHEET {
         --cohorts ${cohorts.join(' ')} ${refresh_ids}
     """
 
-    // task.ext.fixtures, set from config in the stub tests, is a directory holding both outputs
+    // task.ext.fixtures, set from config in the stub tests, is a directory holding all three outputs
     stub:
     def fixtures = task.ext.fixtures
     if (fixtures) {
         """
-        cp ${fixtures}/*.tsv ${fixtures}/base_vds.txt .
+        cp ${fixtures}/*.tsv ${fixtures}/base_vds.txt ${fixtures}/registered_vds.txt .
         """
     }
     else {
         """
         printf 'sg_id\\tgvcf\\tdataset\\tparticipant\\n' > stub_0.tsv
-        touch base_vds.txt
+        touch base_vds.txt registered_vds.txt
         """
     }
 }

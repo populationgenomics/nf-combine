@@ -103,10 +103,13 @@ Everything that can fail cheaply fails before any cluster starts.
 - The output: `<dataset bucket, or output_root>/vds/<sequencing_type>/<sheet name>.vds`.
 - The output must not exist, unless it's registered:
 
-  | exists | outcome                                                     |
-  |--------|-------------------------------------------------------------|
-  | no     | combine                                                     |
-  | yes    | no combine, logged, no cluster; the VDS is still densified  |
+  | exists | registered | outcome                                                     |
+  |--------|------------|-------------------------------------------------------------|
+  | no     | -          | combine                                                     |
+  | yes    | yes        | no combine, logged, no cluster; the VDS is still densified  |
+  | yes    | no         | fail, no cluster: register or delete it by hand (RISKS.md)  |
+
+  Registration isn't checked with `--register false`: such a run never registers what it writes.
 
 - Whether every dataset VCF of the VDS (`<dataset bucket>/joint_vcf/<sequencing_type>/<name>.vcf.bgz`) exists. If
   they all do, the VDS isn't densified (logged), and so there's no VQSR either.
@@ -118,8 +121,14 @@ Everything that can fail cheaply fails before any cluster starts.
 A submitter task creates the Dataproc cluster (named `combine-<ar-guid>-<random>`) and runs the Hail script
 on it. When the job finishes, or the task receives SIGTERM, it tears the cluster down. The pipeline doesn't
 use spot VMs at all, because Nextflow can't exempt a single process from spot. The task gets one retry, which
-resumes from the combiner plan saved at `<temp bucket>/nf-combine/combiner_plan/<name>.json`, where `<name>`
-is the VDS filename without `.vds`.
+resumes from the combiner plan saved at `<temp bucket>/nf-combine/combiner_plan/<key>.json`. `<key>` is
+`<name>_<base hash>`: `<name>` is the VDS filename without `.vds`, and `<base hash>` is the first 8 hex characters
+of the SHA-256 of the base VDS path. With no base, `<key>` is just `<name>`. The combiner's temp files
+(`combiner_temp/<key>`) and the removal VDS (below) use the same key.
+
+*Why the base is in the key:* the base is the newest registered VDS at the time of the run, so a rerun of the same
+SGs can find a different one if another VDS was registered in between. Keyed by the name alone, that rerun would
+resume the earlier base's plan, or reuse its removal VDS, and build on the old base without saying so.
 
 If the VDS is already complete (both `reference_data/_SUCCESS` and `variant_data/_SUCCESS` exist), the
 submitter skips the cluster. That's the retry after a combine that succeeded and a registration that
@@ -138,7 +147,7 @@ treated as ordinary additions.
 
 Removal comes first, and drops any alleles only the removed SGs carried. If there's nothing to add, the
 result is written straight to the VDS path. Otherwise it's written to
-`<temp bucket>/nf-combine/combiner_removal/<name>.vds` and becomes the combiner's base. Because the base has
+`<temp bucket>/nf-combine/combiner_removal/<key>.vds` and becomes the combiner's base. Because the base has
 changed, any saved plan is discarded. A retry that finds that VDS complete skips the removal and resumes the
 plan.
 

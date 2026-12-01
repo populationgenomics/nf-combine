@@ -204,10 +204,13 @@ def checkSeqrParticipants(sheet) {
 
 /*
  * A cheap check on the VDS existence, all other checks are done at SampleSheet construction.
+ * An existing VDS must be registered (one of the project's active 'vds' analyses), or the run fails: it was written
+ * by a run whose registration failed, and a person has to register or delete it (docs/RISKS.md). Not checked
+ * without --register, as such a run never registers what it writes.
  * Also checks whether the VDS's VQSR VCF, and every dataset's VCF of it, exist: densifying and VQSR only make the
  * VQSR VCF, and it's only for the dataset VCFs, so if either is done, the VDS isn't densified.
  */
-def planCombine(sheet, discovered_base, refresh, force) {
+def planCombine(sheet, discovered_base, registered, refresh, force) {
     // the sheet is named for the VDS it makes: <hash of SG and refresh IDs>_<SG count>.tsv
     def output = "${datasetRoot()}/vds/${params.sequencing_type}/${sheet.baseName}.vds"
 
@@ -216,6 +219,13 @@ def planCombine(sheet, discovered_base, refresh, force) {
 
     // check the SUCCESS marker inside the VDS for existence, not the directory
     def exists = file("${output}/variant_data/_SUCCESS").exists()
+
+    if (exists && params.register && !(output in registered)) {
+        error(
+            "${output} exists, but isn't registered in ${metamistProject()}: register it, carrying the run's metadata, " +
+            "or delete it, then run again"
+        )
+    }
 
     return [
         name: sheet.baseName,
@@ -318,13 +328,14 @@ workflow {
     def refresh = params.refresh ? idList(params.refresh).unique() : []
     def cohorts = idList(params.cohorts).unique()
 
-    // [sheet, base_vds.txt]
+    // [sheet, base_vds.txt, registered_vds.txt]
     def built = BUILD_SAMPLESHEET(metamistProject(), params.sequencing_type, cohorts, refresh, runDir())
 
     def planned = built
-        .map { sheet, base ->
+        .map { sheet, base, registered ->
             checkSeqrParticipants(sheet)
-            [sheet, planCombine(sheet, base.text.trim() ?: null, refresh, params.force)]
+            def registered_vds = registered.readLines()*.trim().findAll { path -> path }
+            [sheet, planCombine(sheet, base.text.trim() ?: null, registered_vds, refresh, params.force)]
         }
         .branch { _sheet, plan ->
             done: plan.action == 'done'
@@ -417,7 +428,7 @@ workflow {
         .mix(VQSR.out.vcf)
 
     def dataset_plans = built
-        .flatMap { sheet, _base -> planDatasetVcfs(sheet) }
+        .flatMap { sheet, _base, _registered -> planDatasetVcfs(sheet) }
         .branch { _vds, plan ->
             done: plan.done
             todo: true

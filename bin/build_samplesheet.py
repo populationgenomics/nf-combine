@@ -189,6 +189,18 @@ def newest_vds(analyses: list[dict], sequencing_type: str) -> str | None:
     return analysis_path(max(candidates, key=lambda analysis: analysis['id']))
 
 
+def registered_vds(analyses: list[dict]) -> list[str]:
+    """Lists the project's registered VDSs.
+
+    Args:
+        analyses: The project's active 'vds' analyses.
+
+    Returns:
+        The sorted, distinct paths of the analyses, whatever their sequencing type, without trailing slashes.
+    """
+    return sorted({path.rstrip('/') for analysis in analyses if (path := analysis_path(analysis))})
+
+
 def vds_name(sg_ids: list[str], refresh: list[str]) -> str:
     """Names the VDS made from these SGs.
 
@@ -296,6 +308,8 @@ def main(
 
     write_sheet(rows, to_anypath(f'{name}.tsv'))
     to_anypath('base_vds.txt').write_text(f'{base}\n' if base else '')
+    registered = registered_vds(result['project']['analyses'])
+    to_anypath('registered_vds.txt').write_text(''.join(f'{path}\n' for path in registered))
     n_datasets = len({row['dataset'] for row in rows})
     logger.info(f'{project} {sequencing_type}: {len(rows)} SGs from {n_datasets} dataset(s) -> {name}, base: {base}')
 

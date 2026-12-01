@@ -8,11 +8,13 @@ With a base VDS (see DESIGN.md):
 - sample sheet SGs that the base lacks are added from their gVCFs
 - if no SG in the base would be kept, the base is dropped and the VDS is built from gVCFs alone
 
-Writes a JSON report of the base VDS used and the SGs added, removed and refreshed. The combiner plan and
-temp files are keyed by the VDS name, so a rerun with the same inputs resumes rather than starting again.
+Writes a JSON report of the base VDS used and the SGs added, removed and refreshed. The combiner plan, removal VDS
+and temp files are keyed by the VDS name and a hash of the base VDS path, so a rerun with the same inputs resumes
+rather than starting again, and a rerun on a different base (a newer VDS registered meanwhile) starts afresh.
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -103,8 +105,6 @@ def main() -> None:
         raise RuntimeError(f'{args.out} exists but is incomplete. Inspect and delete it, then rerun')
 
     name = to_path(args.out).stem
-    combiner_temp = os.path.join(args.temp_dir, 'combiner_temp', name)
-    plan = os.path.join(args.temp_dir, 'combiner_plan', f'{name}.json')
 
     sg_to_gvcf = parse_samplesheet(args.samplesheet)
     requested = set(sg_to_gvcf)
@@ -125,11 +125,17 @@ def main() -> None:
     removed = (base_sgs - requested) | refreshed
     added = sorted(requested - (base_sgs - removed))
 
+    # keyed by the base too: a rerun of the same SGs on a different base (a newer VDS registered meanwhile)
+    # must not reuse the earlier base's removal VDS or resume its plan
+    key = f'{name}_{hashlib.sha256(base_vds.encode()).hexdigest()[:8]}' if base_vds else name
+    combiner_temp = os.path.join(args.temp_dir, 'combiner_temp', key)
+    plan = os.path.join(args.temp_dir, 'combiner_plan', f'{key}.json')
+
     force = args.force
     vds_paths = [base_vds] if base_vds else []
     if removed:
         # the base minus the removed SGs, kept so a retry can skip the removal and resume the combiner plan
-        removal_vds = os.path.join(args.temp_dir, 'combiner_removal', f'{name}.vds')
+        removal_vds = os.path.join(args.temp_dir, 'combiner_removal', f'{key}.vds')
         if not added:
             # nothing to combine, so the removal is the whole job
             remove_sgs(base_vds, removed).write(args.out)

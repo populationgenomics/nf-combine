@@ -43,6 +43,8 @@ This step works out the output path (`<dataset bucket>/vds/<seq type>/<name>.vds
 With `--force` there is no base, a supplied `--base_vds` is used next, and the discovered one otherwise.
 
 - If the VDS is already complete, the combine is skipped and the run goes straight to densifying.
+- If the VDS is complete but isn't registered in Metamist, the run fails: someone has to register or delete it by hand.
+  This isn't checked with `--register false`.
 - Otherwise, the run goes on to combine.
 
 It also checks whether the VDS's VQSR VCF (step 6) and every dataset's VCF of the VDS (step 7) already exist. If
@@ -68,8 +70,9 @@ Metamist.
 
 - **Removals first.** Removing SGs also drops alleles that only those SGs carried. The cleaned-up VDS then becomes the
   base for the additions.
-- **Plans saved by name.** Hail's combiner saves a plan as it works, stored under the VDS name. The single retry
-  resumes from that plan instead of starting again.
+- **Plans saved by name and base.** Hail's combiner saves a plan as it works, stored under the VDS name and a hash of
+  the base VDS path. The single retry resumes from that plan instead of starting again. If a newer VDS was registered
+  in between, a rerun builds on it with a fresh plan, rather than resuming the one made for the old base.
 - **No cluster if the VDS exists.** If the VDS is already complete, the cluster isn't started at all. This covers the
   case where the combine succeeded but registration failed.
 - **No spot VMs anywhere.** Nextflow can't exclude a single process from spot instances, so the whole pipeline avoids
