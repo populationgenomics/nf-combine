@@ -1,11 +1,12 @@
 """Offline `nextflow run` checks of main.nf's wiring: the pre-flight checks, where the VDS is written, base VDS
 choice, the no-op for an already-combined SG set, registration, densifying, the run records, and the dataset and seqr
-VCFs made from an existing VQSR VCF.
+VCFs split from an existing VQSR checkpoint.
 Placeholder files stand in for gVCFs. Most runs are stubs; three real runs swap in fake executables to check the
 commands as rendered. The tests are skipped when nextflow isn't on PATH."""
 
 import csv
 import json
+import random
 import shutil
 import subprocess
 from pathlib import Path
@@ -380,93 +381,224 @@ def test_a_vds_whose_dataset_vcfs_all_exist_is_not_densified(run, tmp_path):
     assert not task_names(tasks, 'DENSIFY')
 
 
-def vqsr_vcf(out: Path) -> Path:
-    """Where the VQSR VCF of the run's VDS is kept: <output_root>/tmp for local runs, named for the VDS."""
-    name = vds_name(SGS, [])
-    return out / 'tmp' / 'nf-combine' / 'vqsr' / f'{name}.vcf.bgz'
+def checkpoint_dir(out: Path) -> Path:
+    """Where the VQSR checkpoint of the run's VDS is kept: <output_root>/tmp for local runs, named for the VDS."""
+    return out / 'tmp' / 'nf-combine' / 'vqsr' / vds_name(SGS, []) / 'annotated'
 
 
-def test_a_vds_whose_vqsr_vcf_exists_is_subset_not_densified(run, tmp_path):
+def write_checkpoint(out: Path, count: int = 3) -> list[Path]:
+    """A VQSR checkpoint of empty placeholder annotated fragments, and its manifest. Returns the fragments."""
+    fragments = [checkpoint_dir(out) / f'part-{i:05d}-cccc.annotated.vcf.bgz' for i in range(count)]
+    for fragment in fragments:
+        touch(fragment)
+    (checkpoint_dir(out) / 'manifest.txt').write_text(''.join(f'{fragment.name}\n' for fragment in fragments))
+    return fragments
+
+
+def test_a_vds_whose_vqsr_checkpoint_exists_is_split_not_densified(run, tmp_path):
     out = tmp_path / 'results'
     touch(vds_path(out) / 'variant_data' / '_SUCCESS')
-    touch(vqsr_vcf(out))
-    # no --seqr_vcf: REHEADER_VCF sizes its disk from the dataset VCF, which a stub doesn't write
-    result, out, tasks = run('--vqsr', 'true')
+    fragments = write_checkpoint(out)
+    result, out, tasks = run('--vqsr', 'true', '--split_fragments_per_job', '2')
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "isn't densified, and the dataset VCFs are subset from it" in result.stdout + result.stderr
+    logged = result.stdout + result.stderr
+    assert "isn't densified, and the dataset VCFs are split from its annotated fragments" in logged
     assert not task_names(tasks, 'DENSIFY')
-    assert len(task_names(tasks, 'SUBSET_DATASET_VCF')) == 1
-    subset = task_output(tmp_path, tasks, 'SUBSET_DATASET_VCF')
-    assert f'would subset {vqsr_vcf(out)} to 3 SGs, to {dataset_vcf(out)}' in subset
+    # 3 annotated fragments, 2 a chunk
+    assert len(task_names(tasks, 'SPLIT_DATASET_FRAGMENTS')) == 2
+    assert len(task_names(tasks, 'COMPOSE_DATASET_VCF')) == 1
+    assert not task_names(tasks, 'REHEADER_VCF')
+    compose = task_output(tmp_path, tasks, 'COMPOSE_DATASET_VCF')
+    temp_dir = out / f'{PROJECT}-tmp' / 'nf-combine' / 'dataset_vcf' / vds_name(SGS, [])
+    assert f'would compose {len(fragments)} fragments of ds in {temp_dir}, to {dataset_vcf(out)}' in compose
 
 
-def test_without_vqsr_an_existing_vqsr_vcf_is_not_subset(run, tmp_path):
+def test_without_vqsr_an_existing_checkpoint_is_not_split(run, tmp_path):
     out = tmp_path / 'results'
     touch(vds_path(out) / 'variant_data' / '_SUCCESS')
-    touch(vqsr_vcf(out))
+    write_checkpoint(out)
     result, _out, tasks = run()
     assert result.returncode == 0, result.stdout + result.stderr
     assert not task_names(tasks, 'DENSIFY')
-    assert not task_names(tasks, 'SUBSET_DATASET_VCF')
+    assert not task_names(tasks, 'SPLIT_DATASET_FRAGMENTS')
+    assert not task_names(tasks, 'COMPOSE_DATASET_VCF')
 
 
-def test_an_existing_dataset_vcf_is_not_subset_again(run, tmp_path):
+def test_an_existing_dataset_vcf_is_not_split_again(run, tmp_path):
     out = tmp_path / 'results'
     touch(vds_path(out) / 'variant_data' / '_SUCCESS')
-    touch(vqsr_vcf(out))
+    write_checkpoint(out)
     touch(dataset_vcf(out))
     result, _out, tasks = run('--vqsr', 'true')
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'the ds VCF is already done' in result.stdout + result.stderr
-    assert not task_names(tasks, 'SUBSET_DATASET_VCF')
+    assert not task_names(tasks, 'SPLIT_DATASET_FRAGMENTS')
 
 
-def test_real_subset_commands_as_rendered(run, sheet, tmp_path):
-    """
-    A real (not stub) run whose VDS and VQSR VCF already exist, so it only subsets (nothing is densified), with the
-    tools replaced by fakes on PATH. gcloud and bcftools log each call; gcloud's copies make an empty destination.
-    The submitter fails if called.
-    """
+def test_a_missing_seqr_vcf_is_composed_from_the_checkpoint(run, tmp_path):
+    """The dataset VCF exists, so only the seqr VCF is composed: from the checkpoint, not by reheadering."""
     out = tmp_path / 'results'
     touch(vds_path(out) / 'variant_data' / '_SUCCESS')
-    touch(vqsr_vcf(out))
-    log = 'echo "$(basename "$0") $*" >> calls.log'
+    write_checkpoint(out)
+    touch(dataset_vcf(out))
+    result, out, tasks = run('--vqsr', 'true', '--seqr_vcf', PROJECT)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not task_names(tasks, 'DENSIFY')
+    assert not task_names(tasks, 'REHEADER_VCF')
+    assert len(task_names(tasks, 'SPLIT_DATASET_FRAGMENTS')) == 1
+    compose = task_output(tmp_path, tasks, 'COMPOSE_DATASET_VCF')
+    assert compose.strip().endswith(f', to {dataset_vcf(out, "_seqr")}')
+
+
+def test_only_datasets_missing_a_vcf_are_split(run, sheet, tmp_path):
+    rows = read_tsv(sheet)
+    rows[2]['dataset'] = 'ds2'
+    write_sheet(rows, str(sheet))
+    out = tmp_path / 'results'
+    touch(vds_path(out) / 'variant_data' / '_SUCCESS')
+    write_checkpoint(out)
+    touch(dataset_vcf(out))
+    result, _out, tasks = run('--vqsr', 'true')
+    assert result.returncode == 0, result.stdout + result.stderr
+    split = task_output(tmp_path, tasks, 'SPLIT_DATASET_FRAGMENTS')
+    assert "into ds2's fragments" in split
+    assert "into ds's fragments" not in split
+    assert task_names(tasks, 'COMPOSE_DATASET_VCF') == ['COMPOSE_DATASET_VCF (' + f'{vds_name(SGS, [])}_ds2)']
+
+
+CONTIGS = {'chr1': 400_000, 'chr2': 200_000}
+
+
+def write_callset(path: Path, samples: list[str]) -> None:
+    """
+    An uncompressed annotated callset over a few BGZF blocks. Some genotypes are half-missing (./1), so some rows'
+    only alt is in one, and chr1 has no records between 150 kb and 200 kb. AC and AN are made up, to check they're
+    left as they are.
+    """
+    rng = random.Random(3)  # noqa: S311 - a fixed seed, not cryptography
+    lines = [
+        '##fileformat=VCFv4.2',
+        *(f'##contig=<ID={name},length={length}>' for name, length in CONTIGS.items()),
+        '##INFO=<ID=AC,Number=A,Type=Integer,Description="Allele count">',
+        '##INFO=<ID=AN,Number=1,Type=Integer,Description="Allele number">',
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+        '\t'.join(['#CHROM', 'POS', 'ID', 'REF', 'ALT', 'QUAL', 'FILTER', 'INFO', 'FORMAT', *samples]),
+    ]
+    for contig, length in CONTIGS.items():
+        pos = 0
+        while (pos := pos + rng.randint(20, 120)) < length:
+            if contig == 'chr1' and 150_000 < pos <= 200_000:
+                continue
+            gts = [rng.choice(['0/0', '0/0', '0/1', '1/1', './.', './1']) for _ in samples]
+            lines.append('\t'.join([contig, str(pos), '.', 'A', 'G', '.', 'PASS', 'AC=99;AN=999', 'GT', *gts]))
+    path.write_text('\n'.join(lines) + '\n')
+
+
+GCLOUD_FAKE = r"""
+echo "$(basename "$0") $*" >> calls.log
+# gcloud storage, on local paths: cp (from stdin with -, or a list on stdin with -I) and objects compose
+if [[ $1 == storage && $2 == cp ]]; then
+    shift 2
+    if [[ $1 == -I ]]; then
+        while read -r src; do cp "$src" "$2"; done
+        exit 0
+    fi
+    dest=${@: -1}
+    if [[ $dest == */ ]]; then mkdir -p "$dest"; else mkdir -p "$(dirname "$dest")"; fi
+    if [[ $1 == - ]]; then cat > "$dest"; else cp "${@:1:$#-1}" "$dest"; fi
+elif [[ $1 == storage && $2 == objects && $3 == compose ]]; then
+    shift 3
+    dest=${@: -1}
+    mkdir -p "$(dirname "$dest")"
+    cat "${@:1:$#-1}" > "$dest.part"
+    mv "$dest.part" "$dest"
+fi
+"""
+
+
+@pytest.mark.skipif(
+    any(shutil.which(tool) is None for tool in ('bcftools', 'tabix')), reason='bcftools or tabix not installed'
+)
+def test_real_split_and_compose(run, sheet, tmp_path):
+    """
+    A real (not stub) run whose VDS and VQSR checkpoint already exist, so it only splits and composes (nothing is
+    densified), with real bcftools, merge_tbi.py and write_compose_script.py, and gcloud faked on local paths. ds has
+    CPG1 and CPG2, and a seqr VCF; ds2 has CPG3. Each VCF must hold exactly the records `bcftools view --min-ac 1`
+    keeps for its SGs, and its merged index must find them as tabix's own index does.
+    """
+    rows = read_tsv(sheet)
+    rows[2]['dataset'] = 'ds2'
+    write_sheet(rows, str(sheet))
+    out = tmp_path / 'results'
+    touch(vds_path(out) / 'variant_data' / '_SUCCESS')
+
+    # the checkpoint: the callset cut into annotated fragments, one of them empty
+    callset = tmp_path / 'callset.vcf'
+    write_callset(callset, SGS)
+    regions = ['chr1:1-150000', 'chr1:150001-200000', 'chr1:200001-400000,chr2']
+    checkpoint_dir(out).mkdir(parents=True)
+    names = []
+    for i, region in enumerate(regions):
+        names.append(f'part-{i:05d}-cccc.annotated.vcf.bgz')
+        subprocess.run(
+            ['bcftools', 'view', '--no-version', '-t', region, '-Oz', '-o', checkpoint_dir(out) / names[-1], callset],
+            check=True,
+        )
+    (checkpoint_dir(out) / 'manifest.txt').write_text(''.join(f'{name}\n' for name in names))
+
     fakes = {
         'build_samplesheet.py': f'cp {sheet} {vds_name(SGS, [])}.tsv; touch base_vds.txt registered_vds.txt',
         'submit_hail.py': NO_DATAPROC,
-        # the dataset's directory doesn't exist yet
-        'gcloud': f'{log}\nif [[ $2 == cp ]]; then mkdir -p "$(dirname "$4")"; touch "$4"; fi',
-        'bcftools': f"{log}\nif [[ $1 == query ]]; then printf '%s\\n' CPG1 CPG2 CPG3; fi",
+        'gcloud': GCLOUD_FAKE,
     }
     config = install_fakes(tmp_path, fakes)
-
-    result, out, tasks = run('-c', str(config), '--vqsr', 'true', stub=False)
+    result, out, tasks = run(
+        '-c', str(config), '--vqsr', 'true', '--split_fragments_per_job', '2', '--seqr_vcf', PROJECT, stub=False
+    )
     assert result.returncode == 0, result.stdout + result.stderr
     assert not task_names(tasks, 'DENSIFY')
+    assert not task_names(tasks, 'REHEADER_VCF')
+    assert len(task_names(tasks, 'SPLIT_DATASET_FRAGMENTS')) == 2
+    assert len(task_names(tasks, 'COMPOSE_DATASET_VCF')) == 2
 
-    final = str(dataset_vcf(out))
-    calls = [line.split() for line in task_output(tmp_path, tasks, 'SUBSET_DATASET_VCF', 'calls.log').splitlines()]
-    assert [call[:3] for call in calls] == [
-        ['gcloud', 'storage', 'cp'],
-        ['bcftools', 'view', '--no-version'],
-        ['bcftools', 'query', '-l'],
-        ['bcftools', 'index', '--tbi'],
-        ['gcloud', 'storage', 'cp'],
-        ['gcloud', 'storage', 'cp'],
+    ds2_vcf = out / 'ds2' / 'joint_vcf' / 'genome' / f'{vds_name(SGS, [])}.vcf.bgz'
+    outputs = [
+        (dataset_vcf(out), ['CPG1', 'CPG2'], ['CPG1', 'CPG2']),
+        (dataset_vcf(out, '_seqr'), ['CPG1', 'CPG2'], ['CPG1-EXT', 'CPG2-EXT']),
+        (ds2_vcf, ['CPG3'], ['CPG3']),
     ]
-    assert calls[0][3] == str(vqsr_vcf(out))
-    view = calls[1]
-    assert after(view, '--samples-file') == 'samples.txt'
-    assert after(view, '--min-ac') == '1'
-    assert '--no-update' in view
-    # the index first, so if the VCF exists it's indexed
-    assert calls[-2][4] == f'{final}.tbi'
-    assert calls[-1][4] == final
-    # nothing but the small text files is left in the work directory
-    workdir = next(t for t in tasks if t['name'].startswith('SUBSET_DATASET_VCF'))['hash']
-    workdir = next((tmp_path / 'work').glob(f'{workdir}*'))
-    assert not list(workdir.glob('*.vcf.bgz*'))
-    assert task_output(tmp_path, tasks, 'SUBSET_DATASET_VCF', 'samples.txt') == 'CPG1\nCPG2\nCPG3\n'
+    for i, (vcf, samples, names_as) in enumerate(outputs):
+        assert Path(f'{vcf}.tbi').exists()
+        query = subprocess.run(['bcftools', 'query', '-l', vcf], check=True, capture_output=True, text=True)
+        assert query.stdout.split() == names_as
+
+        expected = tmp_path / f'expected_{i}.vcf.bgz'
+        subprocess.run(
+            ['bcftools', 'view', '--no-version', '--no-update', '-s', ','.join(samples), '--min-ac', '1',
+             '-Oz', '-o', expected, callset],
+            check=True,
+        )  # fmt: skip
+        subprocess.run(['tabix', '-p', 'vcf', expected], check=True)
+        for region in ['chr1', 'chr2', 'chr1:140000-260000', 'chr1:150001-200000', 'chr2:1000-1500', 'chr1:5-5000']:
+            got = subprocess.run(['bcftools', 'view', '-H', '-r', region, vcf], check=True, capture_output=True)
+            want = subprocess.run(['bcftools', 'view', '-H', '-r', region, expected], check=True, capture_output=True)
+            assert got.stdout == want.stdout, (vcf.name, region)
+        whole = subprocess.run(['bcftools', 'view', '-H', vcf], check=True, capture_output=True, text=True).stdout
+        want = subprocess.run(['bcftools', 'view', '-H', expected], check=True, capture_output=True, text=True)
+        assert whole == want.stdout
+        assert whole.count('\n') > 1000
+        assert 'AC=99;AN=999' in whole
+
+    # the empty dataset fragments weren't uploaded, and nothing but small text files is left in the work directories
+    fragment_dir = out / f'{PROJECT}-tmp' / 'nf-combine' / 'dataset_vcf' / vds_name(SGS, []) / 'fragments'
+    assert sorted(path.name for path in fragment_dir.iterdir()) == [
+        'part-00000-cccc.vcf.bgz', 'part-00000-cccc.vcf.bgz.tbi',
+        'part-00002-cccc.vcf.bgz', 'part-00002-cccc.vcf.bgz.tbi',
+    ]  # fmt: skip
+    for task in task_names(tasks, 'SPLIT_DATASET_FRAGMENTS'):
+        workdir = next(t for t in tasks if t['name'] == task)['hash']
+        workdir = next((tmp_path / 'work').glob(f'{workdir}*'))
+        assert not list(workdir.glob('*.vcf.gz*')) + list(workdir.glob('*.vcf.bgz*'))
 
 
 def test_seqr_vcf_is_made_from_an_existing_dataset_vcf(run, tmp_path):

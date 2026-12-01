@@ -1,6 +1,7 @@
 /*
- * Densified exports -> the VQSR VCF: the whole (genotypes-inclusive) VCF, every sample, with VQSR's filters and
- * annotations, at plan.vqsr_vcf. The dataset VCFs are subset from it.
+ * Densified exports -> the VQSR checkpoint: the annotated fragments, every sample's genotypes with VQSR's filters and
+ * annotations, each a whole VCF with its header, in plan.checkpoint_dir, and the manifest listing them, written last,
+ * at plan.checkpoint. The dataset VCFs are split from them (main.nf).
  *
  * densified: [plan from planVqsr() in main.nf, header-per-shard sites-only shards' manifest, separate-header
  *            sites-only shards' manifest, whole fragments' manifest]
@@ -10,28 +11,21 @@
  * The models are trained on the whole callset, joined by COMPOSE_SITES_ONLY. The SNP tranches are trained, and both
  * modes applied, on chunks of shards_per_job header-per-shard sites-only shards. The whole fragments are chunked
  * separately, by annotate_fragments_per_job, and annotated from the matching sites-only shards' VQSR VCFs, regrouped
- * to match. The annotated fragments are written headless, ready to compose: the header, the annotated fragments in
- * genomic order, and the BGZF EOF block are then joined in GCS (COMPOSE_FRAGMENTS), beside the header, as every
- * annotated fragment is a task output, so all are in the work directory's bucket. The joined VCF is then copied to
- * plan.vqsr_vcf. Everything is keyed by the VDS name, as a run can't tell how many VDSs it will densify until it's
- * planned them.
+ * to match. Each annotated fragment is uploaded to the checkpoint's directory as it's made (ANNOTATE_FRAGMENTS), and
+ * once every chunk is, the manifest is written (WRITE_VQSR_CHECKPOINT). Everything is keyed by the VDS name, as a run
+ * can't tell how many VDSs it will densify until it's planned them.
  */
 
-include { COMPOSE_SITES_ONLY ; COMPOSE_FRAGMENTS } from '../../../modules/local/compose'
+include { COMPOSE_SITES_ONLY } from '../../../modules/local/compose'
 include {
     TRAIN_VQSR_INDEL_MODEL ;
     TRAIN_VQSR_SNP_MODEL ;
     TRAIN_VQSR_SNP_TRANCHES ;
     GATHER_VQSR_SNP_TRANCHES ;
     APPLY_VQSR ;
-    ANNOTATE_FRAGMENTS
+    ANNOTATE_FRAGMENTS ;
+    WRITE_VQSR_CHECKPOINT
 } from '../../../modules/local/vqsr'
-
-// gs://bucket/path for cloud paths (Path.toString() drops the scheme), a plain path locally. No trailing slash: a
-// cloud directory's toUriString() ends in one
-def uriOf(path) {
-    (path.scheme == 'file' ? path.toString() : path.toUriString()).replaceAll('/+$', '')
-}
 
 // a resource VCF and its index: .tbi for bgzipped, .idx (Tribble) for plain text
 def withIndex(path) {
@@ -45,6 +39,11 @@ def stagedResources(vqsr, names) {
 // the file names in a VCF export's manifest (its sites-only shards or whole fragments), in genomic order
 def manifestNames(manifest) {
     manifest.readLines().collect { line -> line.trim() }.findAll { line -> line }
+}
+
+// the name ANNOTATE_FRAGMENTS uploads a whole fragment's annotated fragment as
+def annotatedName(name) {
+    "${name.replaceFirst(/\.bgz$/, '')}.annotated.vcf.bgz".toString()
 }
 
 // a process output's files as a list: a glob matching one file gives a lone path, which is itself iterable
@@ -147,30 +146,25 @@ workflow VQSR {
             [target[0], target[1], order.collect { i -> vcfs[i] }, order.collect { i -> tbis[i] }]
         }
 
-    // each chunk of whole fragments meets the VQSR VCFs of the same partitions, both in partition order
-    ANNOTATE_FRAGMENTS(whole_chunks.join(vqsr_annotate_chunks, by: [0, 1]))
+    // each chunk of whole fragments meets the VQSR VCFs of the same partitions, both in partition order, and the
+    // checkpoint's directory, where its annotated fragments are uploaded
+    def checkpoint_dirs = densified.map { plan, _sites_only, _separate_header, _whole -> [plan.name, plan.checkpoint_dir] }
+    ANNOTATE_FRAGMENTS(whole_chunks.join(vqsr_annotate_chunks, by: [0, 1]).combine(checkpoint_dirs, by: 0))
 
-    // every chunk writes the same header: chunk 0's is used, with its EOF block
-    def headers = ANNOTATE_FRAGMENTS.out.header
-        .filter { _key, index, _header, _eof -> index == 0 }
-        .map { key, _index, header, eof -> [key, header, eof] }
-
-    // the annotated fragments in genomic order: chunks by index, and within one, by partition name (part-NNNNN,
-    // zero-padded). A chunk of one annotated fragment emits a lone path, hence the flatten. Then the header first and
-    // the EOF block last
-    def to_compose = ANNOTATE_FRAGMENTS.out.fragments
-        .map { key, index, vcfs -> [key, [index, [vcfs].flatten().toSorted { vcf -> vcf.name }]] }
+    // once every chunk is uploaded: the annotated fragments' names, in the whole fragments' (genomic) order
+    def to_checkpoint = ANNOTATE_FRAGMENTS.out
         .groupTuple()
-        .join(headers)
-        .join(densified.map { plan, _sites_only, _separate_header, _whole -> [plan.name, plan] })
-        .map { _key, parts, header, eof, plan ->
-            def ordered = parts.toSorted { part -> part[0] }.collectMany { part -> part[1] }
-            def joined = ([header] + ordered + [eof]).collect { vcf -> uriOf(vcf) }
-            [[name: plan.name, final_output: plan.vqsr_vcf], joined, "${uriOf(header.parent)}/compose"]
+        .join(densified.map { plan, _sites_only, _separate_header, whole -> [plan.name, plan, manifestNames(whole)] })
+        .map { key, annotated, plan, names ->
+            def expected = names.collate(vqsr.annotate_fragments_per_job).size()
+            if (annotated.size() != expected) {
+                error("${key}: ${annotated.size()} chunks of annotated fragments, but ${expected} were expected")
+            }
+            [plan, names.collect { name -> annotatedName(name) }]
         }
-    COMPOSE_FRAGMENTS(to_compose)
+    WRITE_VQSR_CHECKPOINT(to_checkpoint)
 
     emit:
-    // [VDS name, its VQSR VCF]
-    vcf = COMPOSE_FRAGMENTS.out.map { plan, vcf -> [plan.name, vcf] }
+    // [VDS name, its VQSR checkpoint's manifest]
+    checkpoint = WRITE_VQSR_CHECKPOINT.out
 }
