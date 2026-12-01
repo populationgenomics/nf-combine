@@ -382,8 +382,8 @@ def test_a_vds_whose_dataset_vcfs_all_exist_is_not_densified(run, tmp_path):
 
 
 def checkpoint_dir(out: Path) -> Path:
-    """Where the VQSR checkpoint of the run's VDS is kept: <output_root>/tmp for local runs, named for the VDS."""
-    return out / 'tmp' / 'nf-combine' / 'vqsr' / vds_name(SGS, []) / 'annotated'
+    """Where the run's VDS's VQSR checkpoint is kept: <output_root>/<dataset>-tmp for local runs, named for the VDS."""
+    return out / f'{PROJECT}-tmp' / 'nf-combine' / 'vqsr' / vds_name(SGS, []) / 'annotated'
 
 
 def write_checkpoint(out: Path, count: int = 3) -> list[Path]:

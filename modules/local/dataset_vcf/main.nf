@@ -1,18 +1,15 @@
+include { shellHelpers } from '../shell'
+
 /*
- * bash: strip_eof FILE cuts the BGZF EOF block off the end of FILE, after checking it's there. bcftools ends every
- * bgzipped file with one, and htsjdk (GATK) reads one in the middle of a file as the end of the file, so it's cut
- * from everything that's composed but the final eof.bgz
+ * A seqr_vcf dataset's plan (planDatasetVcfs() in main.nf) -> [its SG -> participant pairs, for `bcftools reheader
+ * --samples`, and its participants in the VCF's sample order (plan.sgs), to check the result], each as quoted words
+ * for printf.
  */
-def stripEof() {
-    '''
-    strip_eof() {
-        if [[ $(tail -c 28 "$1" | od -An -tx1 | tr -d ' \\n') != 1f8b08040000000000ff0600424302001b0003000000000000000000 ]]; then
-            echo "$1 doesn't end in a BGZF EOF block" >&2
-            exit 1
-        fi
-        truncate -s $(( $(wc -c < "$1") - 28 )) "$1"
-    }
-    '''
+def participantLists(plan) {
+    [
+        plan.sgs.collect { sg -> "'${sg}' '${plan.participants[sg]}'" }.join(' '),
+        plan.sgs.collect { sg -> "'${plan.participants[sg]}'" }.join(' '),
+    ]
 }
 
 /*
@@ -52,9 +49,7 @@ process SPLIT_DATASET_FRAGMENTS {
     script:
     def groups = datasets.collectMany { dataset -> dataset.sgs.collect { sg -> "${sg} ${dataset.dataset}" } }.join(' ')
     """
-    # something in the Batch runtime sets CLOUDSDK_PYTHON=/usr/bin/python3, absent in this image; let gcloud find its own
-    unset CLOUDSDK_PYTHON
-    ${stripEof()}
+    ${shellHelpers()}
 
     scratch=\$(mktemp -d)
     trap 'rm -rf "\$scratch"' EXIT
@@ -82,7 +77,7 @@ process SPLIT_DATASET_FRAGMENTS {
                 bcftools view --no-version -h \$vcf > \$dataset.header.vcf
             fi
             # its compressed header blocks: the same header, compressed alone, without its EOF block
-            header_size=\$(( \$(bcftools view --no-version -h -Oz \$vcf | wc -c) - 28 ))
+            header_size=\$(compressed_header_size \$vcf)
             strip_eof \$vcf
             data_size=\$(( \$(wc -c < \$vcf) - header_size ))
             if (( data_size > 0 )); then
@@ -135,12 +130,8 @@ process COMPOSE_DATASET_VCF {
 
     script:
     def parts = fragments.findAll { fragment -> fragment.data_size > 0 }
-    def make_vcf = !plan.done
-    def make_seqr = plan.seqr_output && !plan.seqr_done
     def dir = plan.temp_dir
-    // SG -> participant pairs, and the participants in the VCF's sample order (plan.sgs), to check the result
-    def pairs = make_seqr ? plan.sgs.collect { sg -> "'${sg}' '${plan.participants[sg]}'" }.join(' ') : ''
-    def participants = make_seqr ? plan.sgs.collect { sg -> "'${plan.participants[sg]}'" }.join(' ') : ''
+    def (pairs, participants) = plan.make_seqr ? participantLists(plan) : ['', '']
     def dataset_vcf = """
     # the index first: if the VCF exists, it's complete and indexed
     gcloud storage objects compose ${dir}/header.vcf.bgz ${dir}/body.vcf.bgz ${dir}/eof.bgz ${dir}/dataset.vcf.bgz
@@ -152,11 +143,8 @@ process COMPOSE_DATASET_VCF {
     printf '%s\\t%s\\n' ${pairs} > participants.txt
     printf '%s\\n' ${participants} > expected_participants.txt
     bcftools reheader --samples participants.txt --output seqr_header.vcf ${header}
-    bcftools query -l seqr_header.vcf > seqr_samples.txt
-    if ! diff seqr_samples.txt expected_participants.txt; then
-        echo "${plan.name}: the seqr header's samples aren't the expected participants" >&2
-        exit 1
-    fi
+    check_samples seqr_header.vcf expected_participants.txt \\
+        "${plan.name}: the seqr header's samples aren't the expected participants"
     bcftools view --no-version -Oz -o seqr_header.vcf.bgz seqr_header.vcf
     strip_eof seqr_header.vcf.bgz
     merge_tbi.py --header_size \$(wc -c < seqr_header.vcf.bgz) --fragments fragments.tsv --output seqr.vcf.bgz.tbi
@@ -169,9 +157,7 @@ process COMPOSE_DATASET_VCF {
     gcloud storage cp seqr.vcf.bgz.tbi ${plan.seqr_output}.tbi
     """
     """
-    # something in the Batch runtime sets CLOUDSDK_PYTHON=/usr/bin/python3, absent in this image; let gcloud find its own
-    unset CLOUDSDK_PYTHON
-    ${stripEof()}
+    ${shellHelpers()}
 
     # printf is a builtin, so the line length isn't limited
     printf '%s\\n' ${parts.collect { fragment -> "${plan.fragment_dir}/${fragment.name}" }.join(' ')} > bodies.txt
@@ -182,16 +168,11 @@ process COMPOSE_DATASET_VCF {
 
     # exactly the dataset's SGs, in order
     printf '%s\\n' ${plan.sgs.join(' ')} > expected_samples.txt
-    bcftools query -l ${header} > samples.txt
-    if ! diff samples.txt expected_samples.txt; then
-        echo "${plan.name}: the dataset fragments' samples aren't the dataset's SGs" >&2
-        exit 1
-    fi
+    check_samples ${header} expected_samples.txt "${plan.name}: the dataset fragments' samples aren't the dataset's SGs"
 
     # the header, compressed alone, without its EOF block, to go first in the compose; and the EOF block, to go last
     bcftools view --no-version -Oz -o header.vcf.bgz ${header}
-    tail -c 28 header.vcf.bgz > eof.bgz
-    strip_eof header.vcf.bgz
+    split_eof header.vcf.bgz eof.bgz
     gcloud storage cp header.vcf.bgz eof.bgz ${dir}/
 
     # the dataset fragments' indexes, merged into the index of a VCF with records after this header
@@ -200,7 +181,7 @@ process COMPOSE_DATASET_VCF {
     gcloud storage cp -I tbis/ < tbis.txt
     printf '%s\\t%s\\t%s\\n' ${parts.collect { fragment -> "tbis/${fragment.name}.tbi ${fragment.header_size} ${fragment.data_size}" }.join(' ')} > fragments.tsv
     merge_tbi.py --header_size \$(wc -c < header.vcf.bgz) --fragments fragments.tsv --output dataset.vcf.bgz.tbi
-    ${make_seqr ? seqr_header : ''}
+    ${plan.make_seqr ? seqr_header : ''}
     # the body: every dataset fragment's records, in genomic order
     write_compose_script.py \\
         --manifest bodies.txt \\
@@ -208,12 +189,12 @@ process COMPOSE_DATASET_VCF {
         --temp_dir ${dir}/intermediates \\
         --script compose.sh
     bash compose.sh
-    ${make_vcf ? dataset_vcf : ''}
-    ${make_seqr ? seqr_vcf : ''}
+    ${plan.make_vcf ? dataset_vcf : ''}
+    ${plan.make_seqr ? seqr_vcf : ''}
     """
 
     stub:
-    def outputs = [plan.done ? null : plan.final_output, plan.seqr_output && !plan.seqr_done ? plan.seqr_output : null]
+    def outputs = [plan.make_vcf ? plan.final_output : null, plan.make_seqr ? plan.seqr_output : null]
     """
     echo "would compose ${fragments.count { fragment -> fragment.data_size > 0 }} fragments of ${plan.dataset} in ${plan.temp_dir}, to ${outputs.findAll { output -> output }.join(' and ')}"
     """
@@ -244,12 +225,9 @@ process REHEADER_VCF {
     tuple val(plan), val(plan.seqr_output)
 
     script:
-    // SG -> participant pairs, and the participants in the VCF's sample order (plan.sgs), to check the result
-    def pairs = plan.sgs.collect { sg -> "'${sg}' '${plan.participants[sg]}'" }.join(' ')
-    def expected = plan.sgs.collect { sg -> "'${plan.participants[sg]}'" }.join(' ')
+    def (pairs, expected) = participantLists(plan)
     """
-    # something in the Batch runtime sets CLOUDSDK_PYTHON=/usr/bin/python3, absent in this image; let gcloud find its own
-    unset CLOUDSDK_PYTHON
+    ${shellHelpers()}
 
     scratch=\$(mktemp -d)
     trap 'rm -rf "\$scratch"' EXIT
@@ -262,11 +240,8 @@ process REHEADER_VCF {
     rm \$scratch/input.vcf.bgz
 
     # every sample renamed, in the same order
-    bcftools query -l \$scratch/seqr.vcf.bgz > samples.txt
-    if ! diff samples.txt expected_samples.txt; then
-        echo "${plan.name}: the reheadered VCF's samples aren't the expected participants" >&2
-        exit 1
-    fi
+    check_samples \$scratch/seqr.vcf.bgz expected_samples.txt \\
+        "${plan.name}: the reheadered VCF's samples aren't the expected participants"
 
     bcftools index --tbi --threads ${task.cpus} \$scratch/seqr.vcf.bgz
     gcloud storage cp \$scratch/seqr.vcf.bgz ${plan.seqr_output}

@@ -126,8 +126,8 @@ This step runs on every densified VDS when `--vqsr` is set. VQSR is GATK's
 machine-learning filter. It learns what real variants look like from trusted reference sets, then scores and filters
 every site. Its result is the **VQSR checkpoint**: the annotated fragments, which hold every sample's genotypes with
 VQSR's filters and annotations, each a complete VCF with its own header, in
-`<temp bucket>/nf-combine/vqsr/<name>/annotated/` (`<output_root>/tmp/nf-combine/...` for local runs), and a manifest
-listing them in genomic order, `manifest.txt`, beside them.
+`<temp bucket>/nf-combine/vqsr/<name>/annotated/` (`<output_root>/<dataset>-tmp/nf-combine/...` for local runs), and a
+manifest listing them in genomic order, `manifest.txt`, beside them.
 
 *Why it's kept, and why in the temp bucket:* it's the point a run resumes from. A later run that finds it skips
 densifying and VQSR, and only splits the missing dataset and seqr VCFs from it. It's large, so it's left to the temp
@@ -167,17 +167,17 @@ VM with twice that file's size in disk. See [ADR 0001](adr/0001-dataset-vcfs-com
      fragment is its header alone.
    - Each is uploaded, then deleted, before the next is made, so the task's disk holds one at a time.
 7. **Write the manifest (`WRITE_VQSR_CHECKPOINT`).** Once every chunk's annotated fragments are uploaded, the manifest
-   listing them is written.
-   *Why it's written last:* an upload appears in one step, so if the manifest exists, every annotated fragment it
-   lists is complete. A later run trusts it, without checking each fragment. It's also the checkpoint's newest file, so
-   the lifecycle rules remove it no later than the fragments.
+   listing them is written. There is a potential issue here, where towards the end of the lifecycle policy data files 
+   will start expiring before the manifest, but this should be a brief period of partial-deletion, and the intention is
+   that any resumption of the partial workflow would occur soon after the data is written, so this risk is accepted.
 
 ## 7. One VCF per dataset (`SPLIT_DATASET_FRAGMENTS`, `COMPOSE_DATASET_VCF`)
 
 A plan is made for each dataset in the sample sheet. It covers that dataset's SGs and the output path
 `<dataset bucket>/joint_vcf/<seq type>/<name>.vcf.bgz`. Datasets whose VCF (and seqr VCF, if they get one) already
 exist are skipped. The rest are split from the VQSR checkpoint, whether this run made it or an earlier one did.
-Without `--vqsr`, no dataset VCFs are made.
+Without `--vqsr`, no dataset VCFs are split, even from an existing VQSR checkpoint. The only VCF made is a missing
+seqr VCF beside an existing dataset VCF, by `REHEADER_VCF` (step 8).
 
 1. **Split the annotated fragments (`SPLIT_DATASET_FRAGMENTS`).** The checkpoint's annotated fragments are grouped
    into chunks of `split_fragments_per_job`. For each chunk, one task copies each annotated fragment in turn to a
@@ -222,7 +222,7 @@ seqr VCF index already exists are skipped.
 
 It's normally made alongside the dataset VCF, from the same dataset fragments (step 7), under a header with the
 samples renamed, with its own merged index. That's also how it's made when the dataset VCF already exists, so long as
-the VQSR checkpoint does. If the checkpoint has gone, `REHEADER_VCF` makes it from the dataset VCF instead: the task
+the VQSR checkpoint does and `--vqsr` is on. Otherwise `REHEADER_VCF` makes it from the dataset VCF instead: the task
 copies the dataset's VCF to a scratch folder on its own disk, renames the samples with `bcftools reheader`, checks that
 every sample was renamed, indexes the result, and uploads the VCF and then its index. The scratch folder is deleted
 when the task ends, whether it succeeds or not.

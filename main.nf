@@ -105,21 +105,25 @@ def tempRoot() {
     "${tempBucket()}/nf-combine"
 }
 
+// a dataset's bucket, or <output_root>/<dataset> for local runs: where its VCFs go, and the base of its temp bucket
+def datasetBucketOf(dataset) {
+    params.output_root ? "${uriOf(file(params.output_root))}/${dataset}" : bucketOf(dataset)
+}
+
 // a dataset's temp bucket's root for the pipeline's files, or <output_root>/<dataset>-tmp/nf-combine for local runs
 def datasetTempRootOf(dataset) {
-    params.output_root ? "${uriOf(file(params.output_root))}/${dataset}-tmp/nf-combine" : "${bucketOf(dataset)}-tmp/nf-combine"
+    "${datasetBucketOf(dataset)}-tmp/nf-combine"
 }
 
 /*
  * The VQSR checkpoint of a VDS: its annotated fragments, every sample with VQSR's filters and annotations, each a VCF
  * with its header, in this directory, and the manifest listing them in genomic order, written last, beside them. The
- * dataset VCFs are split from them. In the temp bucket (<output_root>/tmp for local runs: Nextflow checks the manifest
- * exists, and can't read the bucket offline), named for the VDS, so a later run finds it. Once the bucket's lifecycle
- * rules remove it, a missing dataset VCF means densifying again.
+ * dataset VCFs are split from them. In the temp bucket (<output_root>/<dataset>-tmp for local runs: Nextflow checks
+ * the manifest exists, and can't read the bucket offline), named for the VDS, so a later run finds it. Once the
+ * bucket's lifecycle rules remove it, a missing dataset VCF means densifying again.
  */
 def vqsrCheckpointDir(name) {
-    def root = params.output_root ? "${uriOf(file(params.output_root))}/tmp/nf-combine" : tempRoot()
-    "${root}/vqsr/${name}/annotated"
+    "${datasetTempRootOf(params.dataset)}/vqsr/${name}/annotated"
 }
 
 def vqsrCheckpoint(name) {
@@ -314,14 +318,18 @@ def planVqsr(densify_plan) {
  *
  * A seqr_vcf dataset's plan also has seqr_output, beside the VCF: the same VCF, with each SG's sample renamed to
  * its participant ID (checkSeqrParticipants()). Its index is written last, so if that exists, the VCF is done.
+ *
+ * make_vcf and make_seqr are what's missing, and so what's to be made: the dataset VCF, and the seqr VCF (never, for
+ * a dataset without one). Everything downstream reads them, rather than working it out from done and seqr_done.
  */
 def planDatasetVcfs(sheet) {
     def vds = sheet.baseName
     def by_dataset = sheet.splitCsv(header: true, sep: '\t').groupBy { row -> row.dataset }
     by_dataset.collect { dataset, rows ->
-        def root = params.output_root ? "${uriOf(file(params.output_root))}/${dataset}" : bucketOf(dataset)
+        def root = datasetBucketOf(dataset)
         def output = "${root}/joint_vcf/${params.sequencing_type}/${vds}.vcf.bgz"
         def temp_dir = "${datasetTempRootOf(dataset)}/dataset_vcf/${vds}"
+        def done = file(output).exists()
         def plan = [
             name: "${vds}_${dataset}",
             dataset: dataset,
@@ -329,16 +337,20 @@ def planDatasetVcfs(sheet) {
             // sorted, as the sample order is the VCF's
             sgs: rows.collect { row -> row.sg_id }.toSorted(),
             final_output: output,
-            done: file(output).exists(),
+            done: done,
+            make_vcf: !done,
+            make_seqr: false,
             temp_dir: temp_dir,
             fragment_dir: "${temp_dir}/fragments",
         ]
         if (dataset in seqrDatasets()) {
             def seqr_output = "${root}/joint_vcf/${params.sequencing_type}/${vds}_seqr.vcf.bgz"
+            def seqr_done = file("${seqr_output}.tbi").exists()
             plan += [
                 seqr_output: seqr_output,
                 participants: rows.collectEntries { row -> [row.sg_id, row.participant] },
-                seqr_done: file("${seqr_output}.tbi").exists(),
+                seqr_done: seqr_done,
+                make_seqr: !seqr_done,
             ]
         }
         [vds, plan]
@@ -347,20 +359,19 @@ def planDatasetVcfs(sheet) {
 
 /*
  * What's to be made of a dataset's plan (planDatasetVcfs()), as its route: 'done' if its VCF, and its seqr VCF if it
- * gets one, exist; else 'split' if a VQSR checkpoint will be there to split them from (planCombine()); else, if its VCF
- * exists, 'reheader', as the seqr VCF can be made from it (REHEADER_VCF); else 'none': without --vqsr, there's nothing
- * to make the dataset VCF from.
+ * gets one, exist; else 'split' if a VQSR checkpoint will be there to split them from (planCombine(): never without
+ * --vqsr); else, if its VCF exists, 'reheader', as the seqr VCF can be made from it (REHEADER_VCF); else 'none':
+ * without --vqsr, there's nothing to make the dataset VCF from.
  */
 def routeDatasetVcf(plan, from_checkpoint) {
-    def seqr_missing = plan.seqr_output && !plan.seqr_done
     def route = 'none'
-    if (plan.done && !seqr_missing) {
+    if (!plan.make_vcf && !plan.make_seqr) {
         route = 'done'
     }
     else if (from_checkpoint) {
         route = 'split'
     }
-    else if (plan.done) {
+    else if (!plan.make_vcf) {
         route = 'reheader'
     }
     plan + [route: route]
@@ -552,7 +563,7 @@ workflow {
     // only the dataset VCFs this run made: an existing one was registered by the run that made it
     REGISTER_DATASET_VCF(
         COMPOSE_DATASET_VCF.out
-            .filter { plan -> params.register && !plan.done }
+            .filter { plan -> params.register && plan.make_vcf }
             .map { plan -> [plan, plan.final_output] },
         registration,
     )

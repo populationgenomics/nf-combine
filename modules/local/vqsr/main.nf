@@ -9,6 +9,7 @@
  * vqsr holds the settings (planned in main.nf): filter levels, and the resources, as {name: VCF path}. The
  * resource files and their indexes are staged as refs, and are found by their basenames.
  */
+include { shellHelpers } from '../shell'
 
 // VariantRecalibrator's arguments in either mode, apart from its input and outputs: as in cpg-flow-seqr-loader
 def recalibratorArgs(mode, vqsr) {
@@ -258,8 +259,7 @@ process ANNOTATE_FRAGMENTS {
 
     script:
     """
-    # something in the Batch runtime sets CLOUDSDK_PYTHON=/usr/bin/python3, absent in this image; let gcloud find its own
-    unset CLOUDSDK_PYTHON
+    ${shellHelpers()}
 
     scratch=\$(mktemp -d)
     trap 'rm -rf "\$scratch"' EXIT
@@ -350,8 +350,7 @@ process WRITE_VQSR_CHECKPOINT {
 
     script:
     """
-    # something in the Batch runtime sets CLOUDSDK_PYTHON=/usr/bin/python3, absent in this image; let gcloud find its own
-    unset CLOUDSDK_PYTHON
+    ${shellHelpers()}
 
     # printf is a builtin, so the line length isn't limited
     printf '%s\\n' ${names.join(' ')} > manifest.txt

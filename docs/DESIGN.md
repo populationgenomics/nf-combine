@@ -34,7 +34,7 @@ those buckets, for every dataset, as well.
 | `genome_combiner_intervals`, `exome_combiner_intervals` | the regions BED the combiner partitions on, chosen by `sequencing_type`. Both default to variant-balanced BEDs under `gs://cpg-common-main/rd_references/` (1000 intervals for genome, 500 for exome). The run refuses to start if the one for its sequencing type is unset |
 | `genome_densify_intervals`, `exome_densify_intervals`   | the coarser BEDs (500 for genome, 100 for exome) the VDS is read on when densifying. They set the dense MT's partitions, so the number of sites-only shards and whole fragments. Must be `gs://` paths                                                                      |
 | `seqr_vcf`                                              | optional list of datasets whose VCF is also written with participant IDs as the sample names, as `<name>_seqr.vcf.bgz`, indexed. Each of their SGs needs a participant ID, and no two can share one                                                                         |
-| `vqsr`                                                  | default `true`. If `false`, the run stops after densifying                                                                                                                                                                                                                  |
+| `vqsr`                                                  | default `true`. If `false`, there's no VQSR, and no dataset VCF is split, even from an existing VQSR checkpoint. A seqr VCF missing beside an existing dataset VCF is still made, by `REHEADER_VCF`                                                                         |
 | `vqsr_shards_per_job`, `annotate_fragments_per_job`     | how many sites-only shards each VQSR task handles, and how many whole fragments each task copying VQSR's results onto them handles. Both default to 30                                                                                                                      |
 | `split_fragments_per_job`                               | how many annotated fragments each task splitting them into dataset fragments handles. Defaults to 30                                                                                                                                                                        |
 | `snp_filter_level`, `indel_filter_level`, `vqsr_*`      | VQSR's truth-sensitivity filter levels (99.8 and 99.0), and its resource VCFs, as in `cpg-flow-seqr-loader`                                                                                                                                                                 |
@@ -121,8 +121,8 @@ Everything that can fail cheaply fails before any cluster starts.
   exists. If it does, the VDS isn't densified (logged), and the missing dataset and seqr VCFs are split from it.
   The manifest is trusted: the annotated fragments it lists aren't checked.
 - Each dataset's route: done (its VCF, and its seqr VCF if it gets one, exist), split from the VQSR checkpoint (one
-  exists, or VQSR makes one), reheadered (its VCF exists, its seqr VCF doesn't, and there's no checkpoint), or nothing
-  (without `vqsr`) (`routeDatasetVcf`).
+  exists, or VQSR makes one), reheadered (its VCF exists, its seqr VCF doesn't, and there's no checkpoint, or `vqsr`
+  is off), or nothing (without `vqsr`) (`routeDatasetVcf`).
 
 ### 3. Combine (`COMBINE`, `bin/submit_hail.py`, `bin/combiner.py`)
 
@@ -233,7 +233,7 @@ The dataset VCFs are made from the checkpoint, for only the datasets missing a d
 Each dataset VCF this run makes is registered in the dataset's own Metamist project as a `dataset_vcf` analysis,
 linked to the dataset's SGs (`REGISTER_DATASET_VCF`), unless `register` is off.
 If a dataset VCF exists but its seqr VCF doesn't, the seqr VCF is composed from the VQSR checkpoint. If that has
-expired, `REHEADER_VCF` makes it from the dataset VCF instead.
+expired, or `vqsr` is off, `REHEADER_VCF` makes it from the dataset VCF instead.
 See [PROCESS.md](PROCESS.md) for the steps and the reasons behind them.
 
 ### 7. Run records

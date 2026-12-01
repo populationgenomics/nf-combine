@@ -7,6 +7,7 @@
  * separate-header shards: a compose can't cross buckets. A finished compose writes its output in one step, so if the
  * output exists it's complete, and is reused.
  */
+include { shellHelpers } from '../shell'
 
 process COMPOSE_SITES_ONLY {
     tag "${plan.name}"
@@ -20,8 +21,7 @@ process COMPOSE_SITES_ONLY {
 
     script:
     """
-    # something in the Batch runtime sets CLOUDSDK_PYTHON=/usr/bin/python3, absent in this image; let gcloud find its own
-    unset CLOUDSDK_PYTHON
+    ${shellHelpers()}
 
     if gcloud storage objects describe ${plan.composed} > /dev/null 2>&1; then
         echo "${plan.composed} exists, reusing it"
