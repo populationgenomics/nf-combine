@@ -102,9 +102,10 @@ This step (`bin/densify.py`):
 5. Exports three sets of VCF files:
    - sites-only shards, each a complete VCF with its own header, which can be processed independently
    - sites-only shards with a single separate header, designed to be joined into one file
-   - "whole" shards that include every sample's genotypes, each with its own header
+   - whole fragments, which include every sample's genotypes, each with its own header. The nth whole fragment holds
+     the same sites as the nth sites-only shard.
 
-Each export writes a list of its shards (a manifest) last. Later steps use the manifests to decide how to split up
+Each export writes a list of its shards or fragments (a manifest) last. Later steps use the manifests to decide how to split up
 their work.
 
 **Why it's built this way:**
@@ -135,8 +136,8 @@ lifecycle rules. Once they remove it, a missing dataset VCF means densifying aga
    *Why:* the models have to be trained on the whole callset. Compose joins at most 32 files at a time, so it runs in
    rounds. This works because each shard is already a complete compressed block.
 2. **Train the models.** One model is trained for indels and one for SNPs, each on the joined file.
-3. **Score SNPs in chunks (`TRAIN_VQSR_SNP_TRANCHES`).** The header-per-shard files are grouped into chunks of
-   `vqsr_fragments_per_job`, and each chunk is scored against the SNP model.
+3. **Score SNPs in chunks (`TRAIN_VQSR_SNP_TRANCHES`).** The header-per-shard sites-only shards are grouped into
+   chunks of `vqsr_shards_per_job`, and each chunk is scored against the SNP model.
    *Why chunks:* with one task per shard, starting the container and copying the reference files cost almost all of
    the time. Chunking spreads that cost over many shards.
 4. **Gather the SNP results (`GATHER_VQSR_SNP_TRANCHES`).** Every chunk's scoring thresholds are merged into one
@@ -145,19 +146,21 @@ lifecycle rules. Once they remove it, a missing dataset VCF means densifying aga
    shard.
    *Why per shard works:* the indel model covers the whole genome, and GATK looks up results by genomic position.
    Applying it to one shard at a time gives the same result as applying it to the whole file.
-6. **Copy the results onto the genotypes (`ANNOTATE_FRAGMENTS`).** Each whole shard receives the FILTER values and
-   VQSR annotations from the matching sites-only shard.
+6. **Copy the results onto the genotypes (`ANNOTATE_FRAGMENTS`).** Each whole fragment receives the FILTER values
+   and VQSR annotations from the matching sites-only shard, becoming an annotated fragment.
    *Why it's more involved than it sounds:*
-   - The whole shards are grouped into chunks of their own size (`annotate_fragments_per_job`). Each shard's filtered
-     file is regrouped to match.
-   - Shards are paired by their position in the export, not by name, because the names don't match (Hail incorporates a hash value into each fragment name). The shard counts
-     must be equal, and each pair's record counts are compared before annotating.
-   - Each whole shard is annotated from its own small filtered file rather than one joined across shards. Without a
-     region, bcftools would read a joined file from the start of the chromosome every time.
-   - Each annotated shard is written without its header, ready to join. The header is written once, as its own small
-     file. An empty shard is an empty file.
-7. **Join the VQSR VCF (`COMPOSE_FRAGMENTS`).** The header, the annotated shards in genomic order and an end-of-file
-   marker are joined in cloud storage, so nothing is downloaded. The result is then copied to the VQSR VCF's path.
+   - The whole fragments are grouped into chunks of their own size (`annotate_fragments_per_job`). Each sites-only
+     shard's filtered file is regrouped to match.
+   - Whole fragments and sites-only shards are paired by their position in the export, not by name, because the
+     names don't match (Hail incorporates a hash value into each file name). Their counts must be equal, and each
+     pair's record counts are compared before annotating.
+   - Each whole fragment is annotated from its own sites-only shard's small filtered file rather than one joined
+     across shards. Without a region, bcftools would read a joined file from the start of the chromosome every time.
+   - Each annotated fragment is written without its header, ready to join. The header is written once, as its own
+     small file. An empty annotated fragment is an empty file.
+7. **Join the VQSR VCF (`COMPOSE_FRAGMENTS`).** The header, the annotated fragments in genomic order and an
+   end-of-file marker are joined in cloud storage, so nothing is downloaded. The result is then copied to the VQSR
+   VCF's path.
    *Why the end-of-file markers are removed:* bcftools ends every compressed file with an end-of-file marker. GATK and
    htsjdk stop reading when they reach one, even in the middle of a file. The marker is removed from every piece, then
    added once at the very end.

@@ -1,10 +1,12 @@
 /*
- * One VDS -> a dense MT and two sites-only VCF exports, on an ephemeral Dataproc cluster (bin/densify.py). plan
+ * One VDS -> a dense MT, two exports of its sites-only shards and one of its whole fragments, on an ephemeral
+ * Dataproc cluster (bin/densify.py). plan
  * comes from planDensify() in main.nf; cluster holds the Dataproc and Hail settings; hail_lib is the
  * nf_combine_hail package, shipped to the cluster for densify.py to import.
  *
  * Every output is in the temp bucket and named for the VDS, so a retry, or a later run on the same VDS, reuses
- * whatever is complete. Each export's shard manifest is copied into the task, for later processes to scatter on.
+ * whatever is complete. Each export's manifest (Hail's shard-manifest.txt) is copied into the task, for later
+ * processes to scatter on.
  */
 include { clusterArgs } from '../dataproc'
 
@@ -49,7 +51,7 @@ process DENSIFY {
 
     stub:
     """
-    # Hail adds a per-export hash to the shard names, so the exports' names differ
+    # Hail adds a per-export hash to the shard and fragment names, so the exports' names differ
     printf 'part-00000-aaaa.bgz\\npart-00001-aaaa.bgz\\n' > sites_only.manifest
     printf 'header.bgz\\npart-00000-bbbb.bgz\\npart-00001-bbbb.bgz\\n' > separate_header.manifest
     printf 'part-00000-cccc.bgz\\npart-00001-cccc.bgz\\n' > whole_fragments.manifest

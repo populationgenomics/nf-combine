@@ -32,10 +32,10 @@ written to its own bucket, so the service account needs write access to those bu
 | `force`                                                 | default `false`. Makes a fresh build: no base VDS is used and any saved combiner plan is discarded. Can't be combined with `base_vds`                                                                                                                                       |
 | `refresh`                                               | optional list of SG IDs to refresh. Refreshing is the removal of gVCF content, followed by re-adding from the same source path. Typically done when the SG should be included, but a gVCF was truncated/malformed                                                           |
 | `genome_combiner_intervals`, `exome_combiner_intervals` | the regions BED the combiner partitions on, chosen by `sequencing_type`. Both default to variant-balanced BEDs under `gs://cpg-common-main/rd_references/` (1000 intervals for genome, 500 for exome). The run refuses to start if the one for its sequencing type is unset |
-| `genome_densify_intervals`, `exome_densify_intervals`   | the coarser BEDs (500 for genome, 100 for exome) the VDS is read on when densifying. They set the dense MT's partitions, and so the number of shards in each VCF export. Must be `gs://` paths                                                                              |
+| `genome_densify_intervals`, `exome_densify_intervals`   | the coarser BEDs (500 for genome, 100 for exome) the VDS is read on when densifying. They set the dense MT's partitions, so the number of sites-only shards and whole fragments. Must be `gs://` paths                                                                      |
 | `seqr_vcf`                                              | optional list of datasets whose VCF is also written with participant IDs as the sample names, as `<name>_seqr.vcf.bgz`, indexed. Each of their SGs needs a participant ID, and no two can share one                                                                         |
 | `vqsr`                                                  | default `true`. If `false`, the run stops after densifying                                                                                                                                                                                                                  |
-| `vqsr_fragments_per_job`, `annotate_fragments_per_job`  | how many shards each VQSR task, and each task copying VQSR's results onto the whole fragments, handles. Both default to 100                                                                                                                                                 |
+| `vqsr_shards_per_job`, `annotate_fragments_per_job`     | how many sites-only shards each VQSR task handles, and how many whole fragments each task copying VQSR's results onto them handles. Both default to 30                                                                                                                      |
 | `snp_filter_level`, `indel_filter_level`, `vqsr_*`      | VQSR's truth-sensitivity filter levels (99.8 and 99.0), and its resource VCFs, as in `cpg-flow-seqr-loader`                                                                                                                                                                 |
 | `target_records`, `branch_factor`, `gvcf_batch_size`    | combiner tuning, with the same defaults for both sequencing types                                                                                                                                                                                                           |
 | `register`                                              | default `true`. If `false`, the VDS and dataset VCFs are written but not registered                                                                                                                                                                                         |
@@ -58,7 +58,7 @@ written to its own bucket, so the service account needs write access to those bu
                                                                                       unless its VQSR VCF, or all
                                                      │                                dataset VCFs, exist
                                                      ▼
-                         dense MT, sites-only VCF shards (two layouts), whole-VCF fragments
+                         dense MT, sites-only shards (two layouts), whole fragments
                                                      │ --vqsr
                                                      ▼
                          VQSR ─▶ VQSR VCF (every sample) ◀─ or an existing one
@@ -175,10 +175,10 @@ The Hail script:
   its own alt. Hail's split copies the whole site's arrays onto every row, and GATK reads the first value, so
   without this every row would get the first alt's values. No INFO field is pipe-delimited, as VQSR can't parse
   them.
-- writes the dense MT, then exports it three times, each as a directory of shards in partition order:
-  - sites-only, a header per shard: each shard is a valid VCF on its own, for VQSR's per-shard steps
-  - sites-only, separate header: the header and the shards join into one VCF, to train VQSR's models
-  - whole fragments, a header per shard, with genotypes: VQSR's results are copied onto these, and they're split
+- writes the dense MT, then exports it three times, each as a directory of VCFs in partition order:
+  - sites-only shards, a header each: each shard is a valid VCF on its own, for VQSR's per-shard steps
+  - sites-only shards, separate header: the header and the shards join into one VCF, to train VQSR's models
+  - whole fragments, a header each, with genotypes: VQSR's results are copied onto these, and they're split
     into the dataset VCFs
 
 Everything is written under `<temp bucket>/nf-combine/densify/<name>/`. Because it's named for the VDS, a retry,
@@ -189,10 +189,10 @@ three manifests already exist, the submitter skips the cluster.
 
 The dense MT isn't registered or published. Nothing downstream reads it: it's kept only to resume from, and the
 temp bucket's lifecycle rules remove it. The VCF exports are the product. The task copies each export's manifest
-into its work directory, so the VQSR steps can split their work across the shards.
+into its work directory, so the VQSR steps can split their work across the shards and fragments.
 
 Sites-only shards and whole fragments come from the same partitions. The nth whole fragment holds the same records
-as the nth sites-only shard. Hail gives each export's shards different names, so later steps pair them by position.
+as the nth sites-only shard. Hail gives each export's files different names, so later steps pair them by position.
 
 ### 6. VQSR and dataset VCFs
 

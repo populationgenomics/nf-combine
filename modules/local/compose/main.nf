@@ -4,8 +4,8 @@
  * DENSIFY's copy of the export's shard manifest.
  *
  * Port of cpg-flow-seqr-loader's ConcatenateVcfsWithGcloud. The joined VCF is in the temp bucket, beside the
- * fragments: a compose can't cross buckets. A finished compose writes its output in one step, so if the output
- * exists it's complete, and is reused.
+ * separate-header shards: a compose can't cross buckets. A finished compose writes its output in one step, so if the
+ * output exists it's complete, and is reused.
  */
 
 process COMPOSE_SITES_ONLY {
@@ -28,7 +28,7 @@ process COMPOSE_SITES_ONLY {
         exit 0
     fi
 
-    # sizes, to skip the fragments of empty partitions
+    # sizes, to skip the shards of empty partitions
     gcloud storage ls -l ${plan.separate_header}/ > fragment_sizes.txt
 
     write_compose_script.py \\
@@ -49,13 +49,13 @@ process COMPOSE_SITES_ONLY {
 }
 
 /*
- * Fragments already in GCS -> one object, joined by `gcloud storage objects compose`. fragments are gs:// URIs in
- * the order they're joined. They're named, not staged, so nothing is downloaded. A compose can't cross buckets, so
- * the joining happens in compose_dir, which must be in the fragments' bucket. If the plan has a final_output, the
- * joined object is then copied there. A copy writes its output in one step, so if final_output exists it's complete,
- * and is reused.
+ * Annotated fragments already in GCS, with a header before them and an EOF block after -> one object, joined by
+ * `gcloud storage objects compose`. fragments holds the gs:// URIs of every object to join, in order. They're named,
+ * not staged, so nothing is downloaded. A compose can't cross buckets, so the joining happens in compose_dir, which
+ * must be in the annotated fragments' bucket. If the plan has a final_output, the joined object is then copied there.
+ * A copy writes its output in one step, so if final_output exists it's complete, and is reused.
  *
- * Every fragment is composed, empty or not: an empty object adds nothing. Used to join the VQSR VCF (VQSR).
+ * Every annotated fragment is composed, empty or not: an empty object adds nothing. Used to join the VQSR VCF (VQSR).
  */
 process COMPOSE_FRAGMENTS {
     tag "${plan.name}"
@@ -97,6 +97,6 @@ process COMPOSE_FRAGMENTS {
 
     stub:
     """
-    echo "would compose ${fragments.size()} fragments in ${compose_dir}, then copy to ${plan.final_output}"
+    echo "would compose ${fragments.size()} objects in ${compose_dir}, then copy to ${plan.final_output}"
     """
 }

@@ -250,13 +250,14 @@ process APPLY_VQSR {
  * without a BGZF EOF block. The chunk's header is written alone, bgzipped and without an EOF block, and so is the EOF
  * block, to go first and last in the compose.
  *
- * Each fragment is annotated against its own shard's VQSR VCF, not one joined across shards: without a region,
- * bcftools reads the annotation file from the start of the fragment's chromosome, so every fragment would read most
- * of a chromosome. Fragments and VQSR VCFs come in partition order, and are paired by position: their names aren't
- * expected to match. Each pair must hold the same records: their record counts are compared before annotating.
+ * Each whole fragment is annotated against its own sites-only shard's VQSR VCF, not one joined across shards:
+ * without a region, bcftools reads the annotation file from the start of the fragment's chromosome, so every fragment
+ * would read most of a chromosome. Whole fragments and VQSR VCFs come in partition order, and are paired by position:
+ * their names aren't expected to match. Each pair must hold the same records: their record counts are compared before
+ * annotating.
  *
  * Every chunk's header gets VQSR's header lines from -h, so every chunk writes the same header. An empty partition's
- * fragment is an empty file: composing it adds nothing.
+ * annotated fragment is an empty file: composing it adds nothing.
  */
 process ANNOTATE_FRAGMENTS {
     tag "${key} chunk ${chunk}"
@@ -278,7 +279,7 @@ process ANNOTATE_FRAGMENTS {
         bcftools view -h "\$1" | sed -n 's/^##INFO=<ID=\\([^,]*\\),.*/\\1/p' | LC_ALL=C sort
     }
 
-    # both in partition order, as staged: the nth fragment pairs with the nth VQSR VCF
+    # both in partition order, as staged: the nth whole fragment pairs with the nth VQSR VCF
     fragments=(${fragments})
     vqsr_vcfs=(${vqsr_vcfs})
     if (( \${#fragments[@]} != \${#vqsr_vcfs[@]} )); then
@@ -287,7 +288,8 @@ process ANNOTATE_FRAGMENTS {
     fi
     first=\${vqsr_vcfs[0]}
 
-    # VQSR's INFO fields are the ones its VCF has and the fragments don't. The rest are left as the fragments have them
+    # VQSR's INFO fields are the ones its VCF has and the whole fragments don't. The rest are left as the fragments
+    # have them
     vqsr_fields=\$(LC_ALL=C comm -13 <(info_ids \${fragments[0]}) <(info_ids \$first))
     if ! grep -qx AS_VQSLOD <<< "\$vqsr_fields"; then
         echo "\$first has no AS_VQSLOD the fragments lack: is it a VQSR VCF? New fields: \$vqsr_fields" >&2
@@ -296,7 +298,7 @@ process ANNOTATE_FRAGMENTS {
     columns=FILTER\$(printf ',INFO/%s' \$vqsr_fields)
     echo "Copying \$columns"
 
-    # VQSR's FILTER lines and its new INFO lines. Built from header lines alone, as any shard may be empty
+    # VQSR's FILTER lines and its new INFO lines. Built from header lines alone, as any sites-only shard may be empty
     bcftools view -h \$first \\
         | grep -E "^##FILTER=|^##INFO=<ID=(\$(paste -sd '|' - <<< "\$vqsr_fields"))," > vqsr_header_lines.txt
     # the VQSR VCF's header comes from these lines alone
@@ -315,7 +317,7 @@ process ANNOTATE_FRAGMENTS {
         name=\${vcf%.bgz}
         # counted by reading the records: neither Hail's nor GATK's tabix indexes hold count metadata, so
         # `bcftools index -n` gives 0 for both, and every fragment would be taken as empty
-        records=\$(bcftools view -H \$vcf | -wc -l)
+        records=\$(bcftools view -H \$vcf | wc -l)
         if [[ \$records != \$(bcftools view -H \$vqsr_vcf | wc -l) ]]; then
             echo "\$vcf and \$vqsr_vcf hold different numbers of records: the exports' partitions don't match" >&2
             exit 1

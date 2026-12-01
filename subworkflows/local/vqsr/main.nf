@@ -2,18 +2,19 @@
  * Densified exports -> the VQSR VCF: the whole (genotypes-inclusive) VCF, every sample, with VQSR's filters and
  * annotations, at plan.vqsr_vcf. The dataset VCFs are subset from it.
  *
- * densified: [plan from planVqsr() in main.nf, header-per-shard manifest, separate-header manifest,
- *            whole fragments' (header-per-shard) manifest]
- * vqsr: settings from main.nf. fragments_per_job, annotate_fragments_per_job, the filter levels, and resources:
+ * densified: [plan from planVqsr() in main.nf, header-per-shard sites-only shards' manifest, separate-header
+ *            sites-only shards' manifest, whole fragments' manifest]
+ * vqsr: settings from main.nf. shards_per_job, annotate_fragments_per_job, the filter levels, and resources:
  *       {name: VCF path}
  *
  * The models are trained on the whole callset, joined by COMPOSE_SITES_ONLY. The SNP tranches are trained, and both
- * modes applied, on chunks of fragments_per_job header-per-shard shards. The whole fragments are chunked separately,
- * by annotate_fragments_per_job, and annotated from the matching shards' VQSR VCFs, regrouped to match. The annotated
- * fragments are written headless, ready to compose: the header, the fragments in genomic order, and the BGZF EOF
- * block are then joined in GCS (COMPOSE_FRAGMENTS), beside the header, as every fragment is a task output, so all are
- * in the work directory's bucket. The joined VCF is then copied to plan.vqsr_vcf. Everything is keyed by the VDS
- * name, as a run can't tell how many VDSs it will densify until it's planned them.
+ * modes applied, on chunks of shards_per_job header-per-shard sites-only shards. The whole fragments are chunked
+ * separately, by annotate_fragments_per_job, and annotated from the matching sites-only shards' VQSR VCFs, regrouped
+ * to match. The annotated fragments are written headless, ready to compose: the header, the annotated fragments in
+ * genomic order, and the BGZF EOF block are then joined in GCS (COMPOSE_FRAGMENTS), beside the header, as every
+ * annotated fragment is a task output, so all are in the work directory's bucket. The joined VCF is then copied to
+ * plan.vqsr_vcf. Everything is keyed by the VDS name, as a run can't tell how many VDSs it will densify until it's
+ * planned them.
  */
 
 include { COMPOSE_SITES_ONLY ; COMPOSE_FRAGMENTS } from '../../../modules/local/compose'
@@ -41,7 +42,7 @@ def stagedResources(vqsr, names) {
     names.collectMany { name -> withIndex(vqsr.resources[name]) }
 }
 
-// the shard names in a vcf export's manifest, in genomic order
+// the file names in a VCF export's manifest (its sites-only shards or whole fragments), in genomic order
 def manifestNames(manifest) {
     manifest.readLines().collect { line -> line.trim() }.findAll { line -> line }
 }
@@ -51,7 +52,8 @@ def asList(files) {
     files instanceof java.nio.file.Path ? [files] : files as List
 }
 
-// a vcf export, in chunks: [[VDS name, chunk index, shard VCFs, their indexes]], in genomic order
+// a VCF export, in chunks: [[VDS name, chunk index, its sites-only shards or whole fragments, their indexes]], in
+// genomic order
 def chunked(key, dir, names, size) {
     def batches = names.collate(size)
     (0..<batches.size()).collect { index ->
@@ -76,7 +78,7 @@ workflow VQSR {
     TRAIN_VQSR_SNP_MODEL(composed, snp_refs, vqsr)
 
     def chunks = densified.flatMap { plan, sites_only, _separate_header, _whole ->
-        chunked(plan.name, plan.sites_only, manifestNames(sites_only), vqsr.fragments_per_job)
+        chunked(plan.name, plan.sites_only, manifestNames(sites_only), vqsr.shards_per_job)
     }
 
     // the whole fragments, in chunks of their own size. Whole fragments and sites-only shards are both exported from
@@ -125,7 +127,7 @@ workflow VQSR {
             }
             (0..<names.size()).collect { offset ->
                 def name = names[offset]
-                [key, index * vqsr.fragments_per_job + offset, vcf_by_name[name], tbi_by_name["${name}.tbi".toString()]]
+                [key, index * vqsr.shards_per_job + offset, vcf_by_name[name], tbi_by_name["${name}.tbi".toString()]]
             }
         }
 
@@ -153,8 +155,9 @@ workflow VQSR {
         .filter { _key, index, _header, _eof -> index == 0 }
         .map { key, _index, header, eof -> [key, header, eof] }
 
-    // the fragments in genomic order: chunks by index, and within one, by partition name (part-NNNNN, zero-padded).
-    // A chunk of one fragment emits a lone path, hence the flatten. Then the header first and the EOF block last
+    // the annotated fragments in genomic order: chunks by index, and within one, by partition name (part-NNNNN,
+    // zero-padded). A chunk of one annotated fragment emits a lone path, hence the flatten. Then the header first and
+    // the EOF block last
     def to_compose = ANNOTATE_FRAGMENTS.out.fragments
         .map { key, index, vcfs -> [key, [index, [vcfs].flatten().toSorted { vcf -> vcf.name }]] }
         .groupTuple()

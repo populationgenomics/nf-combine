@@ -3,7 +3,7 @@
  * built on an ephemeral Dataproc cluster on top of the newest earlier VDS, and registered in Metamist.
  * Unless its VQSR VCF, or every dataset's VCF of it, already exists, the VDS is then densified, on a second cluster,
  * into sites-only VCF shards, and those are filtered with VQSR.
- * VQSR's results are copied onto the whole (genotypes-inclusive) VCF, which is joined into one VCF of every sample:
+ * VQSR's results are copied onto the whole fragments (with genotypes), which are joined into one VCF of every sample:
  * the VQSR VCF, kept in the temp bucket. Each dataset's VCF is subset from it, and registered in the dataset's
  * Metamist project. Datasets in seqr_vcf also get a copy of theirs with the samples named by participant, not SG.
  */
@@ -58,7 +58,7 @@ params {
     dataproc_hail_version: String
 
     vqsr: Boolean
-    vqsr_fragments_per_job: Integer
+    vqsr_shards_per_job: Integer
     annotate_fragments_per_job: Integer
     snp_filter_level: Float
     indel_filter_level: Float
@@ -259,11 +259,11 @@ def planDensify(combine_plan) {
         vds: combine_plan.output,
         checkpoint: "${dir}/${name}_checkpoint.mt",
         mt: "${dir}/${name}.mt",
-        // header per shard: each shard is a valid VCF, for processing shard by shard
+        // sites-only shards, a header each: each shard is a valid VCF, for processing shard by shard
         sites_only: "${dir}/${name}.vcf.bgz",
-        // separate header: the shards concatenate, after the header, into one VCF
+        // sites-only shards, separate header: the shards concatenate, after the header, into one VCF
         separate_header: "${dir}/${name}_separate.vcf.bgz",
-        // fragments of a genotypes-inclusive VCF representation
+        // whole fragments, a header each: the same sites as the sites-only shards, with every SG's genotypes
         whole_fragments: "${dir}/${name}_full.vcf.bgz",
         run_dir: combine_plan.run_dir,
     ]
@@ -402,7 +402,7 @@ workflow {
     DENSIFY(vds_plans.todo.map { plan -> planDensify(plan) }, hail_lib, cluster)
 
     def vqsr = [
-        fragments_per_job: params.vqsr_fragments_per_job,
+        shards_per_job: params.vqsr_shards_per_job,
         annotate_fragments_per_job: params.annotate_fragments_per_job,
         snp_filter_level: params.snp_filter_level,
         indel_filter_level: params.indel_filter_level,
