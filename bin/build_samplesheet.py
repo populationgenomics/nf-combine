@@ -15,11 +15,11 @@ of the SHA-256 of the sorted SG IDs, joined, then 'refresh:' and the sorted refr
 _<SG count>.
 
 Alongside the sheet it writes:
-- base_vds.txt: the newest active 'vds' analysis of this sequencing type, or nothing
+- base_vds.txt: the newest active 'vds' analysis of this sequencing type, or nothing (always nothing with --force)
 - registered_vds.txt: every active 'vds' analysis path in the project, one per line
 
     build_samplesheet.py --project <dataset>[-test] --sequencing-type genome --cohorts COH0001 COH0002 \\
-        [--refresh CPGNNNNN]
+        [--refresh CPGNNNNN] [--force]
 """
 
 import csv
@@ -273,12 +273,13 @@ def check_missing_refresh(input_sgids: set[str], refresh_sgids: list[str]) -> No
         raise SamplesheetError(f'{len(fresh)} SG IDs were due to be refreshed, but were not in input Cohort(s).')
 
 
-def main(
+def main(  # noqa: PLR0913,PLR0917
     project: str,
     sequencing_type: str,
     cohort_ids: list[str],
     refresh: list[str],
     base_vds: str | None = None,
+    force: bool = False,
 ) -> None:
     """Builds the sample sheet, and writes it with the base and registered VDS lists.
 
@@ -287,15 +288,15 @@ def main(
         sequencing_type: The sequencing type to combine, 'genome' or 'exome'.
         cohort_ids: The cohorts to combine; duplicates are ignored.
         refresh: SG IDs to refresh; they change the VDS name.
-        outdir: Where to write the sheet, base_vds.txt and registered_vds.txt.
         base_vds: Optional, base VDS to build on. Skips relevant metamist queries.
+        force: A fresh build: no base VDS is looked up or checked, and base_vds.txt is written empty.
     """
     cohort_ids = sorted(set(cohort_ids))
     result = query(gql(COHORTS_QUERY), variables={'project': project, 'cohorts': cohort_ids})
     check_cohorts(cohort_ids, result['cohorts'])
     rows = build_rows(result['cohorts'], sequencing_type)
 
-    base = base_vds or newest_vds(result['project']['analyses'], sequencing_type)
+    base = None if force else (base_vds or newest_vds(result['project']['analyses'], sequencing_type))
 
     # check for existence of each assay and reference
     validate_file_existence(rows, base)
@@ -322,5 +323,6 @@ if __name__ == '__main__':
     parser.add_argument('--cohorts', required=True, nargs='+', help='Metamist cohort IDs')
     parser.add_argument('--refresh', nargs='*', default=[], help='SG IDs to refresh; they change the VDS name')
     parser.add_argument('--base-vds', default=None, help='A base VDS to build on, skips queries.')
+    parser.add_argument('--force', action='store_true', help='A fresh build: no base VDS, so none is checked')
     args = parser.parse_args()
-    main(args.project, args.sequencing_type, args.cohorts, args.refresh, args.base_vds)
+    main(args.project, args.sequencing_type, args.cohorts, args.refresh, args.base_vds, args.force)

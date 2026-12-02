@@ -3,7 +3,7 @@
 A run takes a set of Metamist cohorts and produces two things: one combined Hail VDS, and one VQSR-filtered VCF for
 each dataset that has samples in those cohorts. Each step checks whether its output
 already exists and skips the work if it does. A failed or repeated run therefore picks up where the last one stopped.
-Output locations are generated based on the combined hash of all sequencing groups, so workflow resumption is reliable. 
+Output locations are generated based on the combined hash of all sequencing groups, so workflow resumption is reliable.
 
 Parameters and design decisions are in [DESIGN.md](DESIGN.md), and terms are defined in [GLOSSARY.md](../GLOSSARY.md).
 
@@ -167,7 +167,7 @@ VM with twice that file's size in disk. See [ADR 0001](adr/0001-dataset-vcfs-com
      fragment is its header alone.
    - Each is uploaded, then deleted, before the next is made, so the task's disk holds one at a time.
 7. **Write the manifest (`WRITE_VQSR_CHECKPOINT`).** Once every chunk's annotated fragments are uploaded, the manifest
-   listing them is written. There is a potential issue here, where towards the end of the lifecycle policy data files 
+   listing them is written. There is a potential issue here, where towards the end of the lifecycle policy data files
    will start expiring before the manifest, but this should be a brief period of partial-deletion, and the intention is
    that any resumption of the partial workflow would occur soon after the data is written, so this risk is accepted.
 

@@ -6,7 +6,7 @@ The VDS is then densified into VCF exports, filtered with VQSR, and split into o
 It's a Nextflow (≥ 26.04, strict syntax) pipeline. Small tasks run on Google Batch, and the combine and densify
 each run on their own ephemeral Dataproc cluster. It can be tested offline with stub runs.
 
-The pipeline is an adaptation of `cpg-seqera-trial-workflows/workflows/cohort_demo`, which provides the 
+The pipeline is an adaptation of `cpg-seqera-trial-workflows/workflows/cohort_demo`, which provides the
 Hail script and the Dataproc submitter. Densify, VQSR and the compose steps are ported from
 `cpg-flow-seqr-loader`. Everything around them follows the conventions of `nf-align`.
 
@@ -16,7 +16,7 @@ Terms are defined in [GLOSSARY.md](../GLOSSARY.md), [RISKS.md](RISKS.md) lists w
 ## Scope of a run
 
 A run writes and registers one VDS in one dataset, for one sequencing type. Its cohorts may contain SGs from
-multiple datasets, so long as the service account running the pipeline has permission to query metamist for 
+multiple datasets, so long as the service account running the pipeline has permission to query metamist for
 all the included cohorts, and read access to the relevant buckets. Each of those datasets also gets its own VCF,
 composed in its own temp bucket and copied to its own bucket, so the service account needs write access to both of
 those buckets, for every dataset, as well.
