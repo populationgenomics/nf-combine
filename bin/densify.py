@@ -48,6 +48,26 @@ PER_ALT_INFO_FIELDS = [
 # INFO arrays that describe the whole site, kept as they are on each split row
 SITE_ARRAY_INFO_FIELDS = ['SB']
 
+# FORMAT header lines for the entry arrays. Hail sets a field's Number from its type, so every array is Number=.,
+# and htslib warns that PL should be Number=G. A field missing from the MT is left out of the header
+FORMAT_METADATA = {
+    'AD': {
+        'Number': 'R',
+        'Type': 'Integer',
+        'Description': 'Allelic depths for the ref and alt alleles in the order listed',
+    },
+    'PL': {
+        'Number': 'G',
+        'Type': 'Integer',
+        'Description': 'Normalized, Phred-scaled likelihoods for genotypes as defined in the VCF specification',
+    },
+    'SB': {
+        'Number': '4',
+        'Type': 'Integer',
+        'Description': "Per-sample component statistics which comprise the Fisher's Exact Test to detect strand bias",
+    },
+}
+
 
 def get_arguments() -> argparse.Namespace:
     """Parses the command line, as built by the DENSIFY process.
@@ -168,7 +188,12 @@ def select_split_allele(mt: hl.MatrixTable) -> hl.MatrixTable:
     return mt.annotate_rows(info=info.annotate(**selected))
 
 
-def export_vcf_shards(sites: hl.Table | hl.MatrixTable, out_dir: str, parallel: str) -> None:
+def export_vcf_shards(
+    sites: hl.Table | hl.MatrixTable,
+    out_dir: str,
+    parallel: str,
+    metadata: dict | None = None,
+) -> None:
     """Exports a VCF as a directory of sites-only shards or whole fragments, unless an earlier attempt finished it.
 
     The manifest is written last, so a directory without one is a partial export, which is removed
@@ -178,6 +203,7 @@ def export_vcf_shards(sites: hl.Table | hl.MatrixTable, out_dir: str, parallel: 
         sites: The HT/MT's rows.
         out_dir: The directory to write.
         parallel: Hail's export_vcf parallel mode, 'header_per_shard' or 'separate_header'.
+        metadata: Header lines' Number, Type and Description, as Hail's export_vcf takes them.
     """
     if to_path(f'{out_dir}/{SHARD_MANIFEST}').exists():
         logger.info(f'Reusing {out_dir}, written by an earlier attempt')
@@ -186,7 +212,7 @@ def export_vcf_shards(sites: hl.Table | hl.MatrixTable, out_dir: str, parallel: 
         logger.info(f'Removing the partial export at {out_dir}')
         to_path(out_dir).rmtree()
     logger.info(f'Writing a VCF export ({parallel}) to {out_dir}')
-    hl.export_vcf(sites, out_dir, tabix=True, parallel=parallel)
+    hl.export_vcf(sites, out_dir, tabix=True, parallel=parallel, metadata=metadata)
 
 
 def main() -> None:
@@ -208,7 +234,12 @@ def main() -> None:
 
     # the whole fragments, with genotypes
     whole_vcf = hl.read_matrix_table(args.out)
-    export_vcf_shards(whole_vcf, args.whole_fragments, parallel='header_per_shard')
+    export_vcf_shards(
+        whole_vcf,
+        args.whole_fragments,
+        parallel='header_per_shard',
+        metadata={'format': FORMAT_METADATA},
+    )
 
     # then the sites-only shards, for VQSR training and application
     sites = whole_vcf.rows()
