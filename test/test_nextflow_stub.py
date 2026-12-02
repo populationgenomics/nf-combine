@@ -7,6 +7,7 @@ commands as rendered. The tests are skipped when nextflow isn't on PATH."""
 import csv
 import json
 import random
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -18,6 +19,12 @@ from conftest import PROJECT, touch
 pytestmark = pytest.mark.skipif(shutil.which('nextflow') is None, reason='nextflow not installed')
 
 MAIN_NF = Path(__file__).parents[1] / 'main.nf'
+# the default Dataproc Hail version, as nextflow.config sets it
+HAIL_VERSION = re.search(
+    r"^\s*dataproc_hail_version\s*=\s*'([^']+)'",
+    (MAIN_NF.parent / 'nextflow.config').read_text(),
+    re.MULTILINE,
+).group(1)
 SGS = ['CPG1', 'CPG2', 'CPG3']
 RUN_DIR = Path('genome/combiner_samplesheets/local-test')
 
@@ -280,7 +287,7 @@ def test_real_commands_as_rendered(run, sheet, tmp_path):
     assert f'base_vds={base}' in own
     assert after(own, '--temp-bucket') == 'gs://cpg-ds-main-tmp'
     assert '--preemptible-secondary-workers' in own
-    assert after(own, '--hail-version') == '0.2.140'
+    assert after(own, '--hail-version') == HAIL_VERSION
     assert ' --labels ar-guid=local-test compute-category=dataproc dataset=ds ' in submit
 
     assert after(hail, '--samplesheet') == f'{name}.tsv'
