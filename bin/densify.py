@@ -48,6 +48,16 @@ PER_ALT_INFO_FIELDS = [
 # INFO arrays that describe the whole site, kept as they are on each split row
 SITE_ARRAY_INFO_FIELDS = ['SB']
 
+# Entry fields exported in the whole fragments. sparse_split_multi rebuilds GT, PGT, AD, PL and GQ for each split
+# row from the local fields; DP, PID and PS describe the sample, not an allele, so hold on any row
+EXPORTED_ENTRY_FIELDS = ['GT', 'GQ', 'DP', 'AD', 'PL', 'PGT', 'PID', 'PS']
+# Entry fields left out of the whole fragments, as sparse_split_multi copies them onto each split row unchanged:
+# - PG, GP: Number=G, indexed by the sample's own gVCF alleles (<NON_REF> included), not the site's or the row's
+# - SB: the sample's strand bias, summed over all its alts, so not this row's alt's (already in INFO SB, FS, SOR)
+# - MIN_DP, RGQ: reference block fields
+# As GATK's GenotypeGVCFs, which drops SB and MIN_DP from its genotypes
+UNSPLIT_ENTRY_FIELDS = ['SB', 'PG', 'GP', 'MIN_DP', 'RGQ']
+
 # FORMAT header lines for the entry arrays. Hail sets a field's Number from its type, so every array is Number=.,
 # and htslib warns that PL should be Number=G. A field missing from the MT is left out of the header
 FORMAT_METADATA = {
@@ -60,11 +70,6 @@ FORMAT_METADATA = {
         'Number': 'G',
         'Type': 'Integer',
         'Description': 'Normalized, Phred-scaled likelihoods for genotypes as defined in the VCF specification',
-    },
-    'SB': {
-        'Number': '4',
-        'Type': 'Integer',
-        'Description': "Per-sample component statistics which comprise the Fisher's Exact Test to detect strand bias",
     },
 }
 
@@ -188,6 +193,27 @@ def select_split_allele(mt: hl.MatrixTable) -> hl.MatrixTable:
     return mt.annotate_rows(info=info.annotate(**selected))
 
 
+def drop_unsplit_entries(mt: hl.MatrixTable) -> hl.MatrixTable:
+    """Drops the entry fields that sparse_split_multi doesn't split, which would be wrong on a split row.
+
+    Done at export rather than in annotate_and_split, so a dense MT written by an earlier attempt is exported the
+    same way.
+
+    Args:
+        mt: The split MT.
+
+    Returns:
+        The MT, with only the entry fields that hold on a split row.
+
+    Raises:
+        ValueError: If the MT has an entry field not known to be split or unsplit.
+    """
+    unknown = sorted(set(mt.entry) - set(EXPORTED_ENTRY_FIELDS) - set(UNSPLIT_ENTRY_FIELDS))
+    if unknown:
+        raise ValueError(f'Entry fields neither split nor known to be unsplit, so not exported: {unknown}')
+    return mt.drop(*[field for field in UNSPLIT_ENTRY_FIELDS if field in mt.entry])
+
+
 def export_vcf_shards(
     sites: hl.Table | hl.MatrixTable,
     out_dir: str,
@@ -235,7 +261,7 @@ def main() -> None:
     # the whole fragments, with genotypes
     whole_vcf = hl.read_matrix_table(args.out)
     export_vcf_shards(
-        whole_vcf,
+        drop_unsplit_entries(whole_vcf),
         args.whole_fragments,
         parallel='header_per_shard',
         metadata={'format': FORMAT_METADATA},
