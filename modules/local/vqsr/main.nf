@@ -241,8 +241,8 @@ process APPLY_VQSR {
  * Each whole fragment is annotated against its own sites-only shard's VQSR VCF, not one joined across shards:
  * without a region, bcftools reads the annotation file from the start of the fragment's chromosome, so every fragment
  * would read most of a chromosome. Whole fragments and VQSR VCFs come in partition order, and are paired by position:
- * their names aren't expected to match. Each pair must hold the same records: their record counts are compared before
- * annotating.
+ * their names aren't expected to match. Each pair must hold the same records: their first records are compared before
+ * annotating, which reads only the start of each file.
  *
  * Every annotated fragment gets VQSR's header lines from -h, so they all have the same header, even an empty
  * partition's, which is written as its header alone.
@@ -301,14 +301,16 @@ process ANNOTATE_FRAGMENTS {
         vcf=\${fragments[i]}
         vqsr_vcf=\${vqsr_vcfs[i]}
         annotated=\$scratch/\${vcf%.bgz}.annotated.vcf.bgz
-        # counted by reading the records: neither Hail's nor GATK's tabix indexes hold count metadata, so
-        # `bcftools index -n` gives 0 for both, and every fragment would be taken as empty
-        records=\$(bcftools view -H \$vcf | wc -l)
-        if [[ \$records != \$(bcftools view -H \$vqsr_vcf | wc -l) ]]; then
-            echo "\$vcf and \$vqsr_vcf hold different numbers of records: the exports' partitions don't match" >&2
+        # each one's first record's CHROM, POS, REF and ALT, or nothing if it's empty. bcftools head stops reading once
+        # it has the record, so the files aren't decompressed past it (and, unlike piping into head, it isn't killed
+        # by SIGPIPE, which pipefail would fail on). Not from the index: neither Hail's nor GATK's tabix indexes hold
+        # count metadata, so `bcftools index -n` gives 0 for both, and every fragment would be taken as empty
+        first_record=\$(bcftools head -h 0 -n 1 \$vcf | cut -f1,2,4,5)
+        if [[ \$first_record != \$(bcftools head -h 0 -n 1 \$vqsr_vcf | cut -f1,2,4,5) ]]; then
+            echo "\$vcf and \$vqsr_vcf start with different records: the exports' partitions don't match" >&2
             exit 1
         fi
-        if (( records == 0 )); then
+        if [[ -z \$first_record ]]; then
             # its header alone: bcftools (1.21 at least) segfaults annotating an empty VCF from another
             bcftools view --no-version -h \$vcf \\
                 | bcftools annotate --no-version -h vqsr_header_lines.txt -Oz -o \$annotated
