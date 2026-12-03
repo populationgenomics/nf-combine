@@ -1,18 +1,19 @@
 /*
  * Combining for one dataset and sequencing type: Metamist cohorts -> gVCFs -> one Hail VDS,
  * built on an ephemeral Dataproc cluster on top of the newest earlier VDS, and registered in Metamist.
- * Unless its VQSR VCF, or every dataset's VCF of it, already exists, the VDS is then densified, on a second cluster,
- * into sites-only VCF shards, and those are filtered with VQSR.
- * VQSR's results are copied onto the whole (genotypes-inclusive) VCF, which is joined into one VCF of every sample:
- * the VQSR VCF, kept in the temp bucket. Each dataset's VCF is subset from it, and registered in the dataset's
- * Metamist project. Datasets in seqr_vcf also get a copy of theirs with the samples named by participant, not SG.
+ * Unless its VQSR checkpoint, or every dataset's VCF of it, already exists, the VDS is then densified, on a second
+ * cluster, into sites-only VCF shards, and those are filtered with VQSR.
+ * VQSR's results are copied onto the whole fragments (with genotypes): the annotated fragments, kept in the temp bucket
+ * as the VQSR checkpoint. Each is split into one dataset fragment per dataset, and each dataset's fragments are joined
+ * in its temp bucket into its dataset VCF, which is registered in the dataset's Metamist project. Datasets in seqr_vcf
+ * also get a copy of theirs with the samples named by participant, not SG.
  */
 
 include { BUILD_SAMPLESHEET } from './modules/local/build_samplesheet'
 include { COMBINE } from './modules/local/combine'
 include { DENSIFY } from './modules/local/densify'
 include { VQSR } from './subworkflows/local/vqsr'
-include { SUBSET_DATASET_VCF ; REHEADER_VCF ; REGISTER_DATASET_VCF } from './modules/local/dataset_vcf'
+include { SPLIT_DATASET_FRAGMENTS ; COMPOSE_DATASET_VCF ; REHEADER_VCF ; REGISTER_DATASET_VCF } from './modules/local/dataset_vcf'
 
 /*
  * Types only: the defaults are in nextflow.config, which conf/base.config reads before this script is parsed.
@@ -58,8 +59,9 @@ params {
     dataproc_hail_version: String
 
     vqsr: Boolean
-    vqsr_fragments_per_job: Integer
+    vqsr_shards_per_job: Integer
     annotate_fragments_per_job: Integer
+    split_fragments_per_job: Integer
     snp_filter_level: Float
     indel_filter_level: Float
     vqsr_hapmap: String
@@ -100,23 +102,38 @@ def tempBucket() {
 }
 
 def tempRoot() {
-    "${tempBucket()}/nf-combine"
+    "${tempBucket()}/${params.sequencing_type}/nf-combine"
+}
+
+// a dataset's bucket, or <output_root>/<dataset> for local runs: where its VCFs go, and the base of its temp bucket
+def datasetBucketOf(dataset) {
+    params.output_root ? "${uriOf(file(params.output_root))}/${dataset}" : bucketOf(dataset)
+}
+
+// a dataset's temp bucket's root for the pipeline's files, or <output_root>/<dataset>-tmp/<sequencing_type>/nf-combine
+// for local runs
+def datasetTempRootOf(dataset) {
+    "${datasetBucketOf(dataset)}-tmp/${params.sequencing_type}/nf-combine"
 }
 
 /*
- * The VQSR VCF of a VDS: every sample, with VQSR's filters and annotations, and what each dataset's VCF is subset
- * from. In the temp bucket (<output_root>/tmp for local runs: Nextflow checks it exists, and can't read the bucket
- * offline), named for the VDS, so a later run finds it. Once the bucket's lifecycle rules remove it, a missing dataset
- * VCF means densifying again.
+ * The VQSR checkpoint of a VDS: its annotated fragments, every sample with VQSR's filters and annotations, each a VCF
+ * with its header, in this directory, and the manifest listing them in genomic order, written last, beside them. The
+ * dataset VCFs are split from them. In the temp bucket (<output_root>/<dataset>-tmp for local runs: Nextflow checks
+ * the manifest exists, and can't read the bucket offline), named for the VDS, so a later run finds it. Once the
+ * bucket's lifecycle rules remove it, a missing dataset VCF means densifying again.
  */
-def vqsrVcf(name) {
-    def root = params.output_root ? "${uriOf(file(params.output_root))}/tmp/nf-combine" : tempRoot()
-    "${root}/vqsr/${name}.vcf.bgz"
+def vqsrCheckpointDir(name) {
+    "${datasetTempRootOf(params.dataset)}/vqsr/${name}/annotated"
+}
+
+def vqsrCheckpoint(name) {
+    "${vqsrCheckpointDir(name)}/manifest.txt"
 }
 
 // per-run records: the sample sheet, the cluster and job, and what the combine added and removed
 def runDir() {
-    "${datasetRoot()}/combiner_samplesheets/${params.arGuid}"
+    "${datasetRoot()}/${params.sequencing_type}/combiner_samplesheets/${params.arGuid}"
 }
 
 // a dataset's Metamist project, at the run's access level
@@ -207,18 +224,24 @@ def checkSeqrParticipants(sheet) {
  * An existing VDS must be registered (one of the project's active 'vds' analyses), or the run fails: it was written
  * by a run whose registration failed, and a person has to register or delete it (docs/RISKS.md). Not checked
  * without --register, as such a run never registers what it writes.
- * Also checks whether the VDS's VQSR VCF, and every dataset's VCF of it, exist: densifying and VQSR only make the
- * VQSR VCF, and it's only for the dataset VCFs, so if either is done, the VDS isn't densified.
+ * Also checks whether the VDS's VQSR checkpoint, and every dataset's VCF of it, exist: densifying and VQSR only make
+ * the checkpoint, and it's only for the dataset VCFs, so if either is done, the VDS isn't densified. from_checkpoint is
+ * whether a checkpoint will be there to split the dataset VCFs from: one exists, or the VDS is densified, and VQSR
+ * makes one.
  */
 def planCombine(sheet, discovered_base, registered, refresh, force) {
     // the sheet is named for the VDS it makes: <hash of SG and refresh IDs>_<SG count>.tsv
-    def output = "${datasetRoot()}/vds/${params.sequencing_type}/${sheet.baseName}.vds"
+    def output = "${datasetRoot()}/${params.sequencing_type}/vds/${sheet.baseName}.vds"
 
     // a supplied --base_vds is the user's to check; force always makes a fresh build
     def base_vds = force ? null : (params.base_vds ?: discovered_base)
 
     // check the SUCCESS marker inside the VDS for existence, not the directory
     def exists = file("${output}/variant_data/_SUCCESS").exists()
+
+    // the manifest is written last, so if it exists the checkpoint is complete, and its fragments aren't checked
+    def checkpoint_done = file(vqsrCheckpoint(sheet.baseName)).exists()
+    def dataset_vcfs_done = planDatasetVcfs(sheet).every { _vds, plan -> plan.done }
 
     if (exists && params.register && !(output in registered)) {
         error(
@@ -235,10 +258,10 @@ def planCombine(sheet, discovered_base, registered, refresh, force) {
         force: force,
         n_sgs: sheet.readLines().count { line -> line.trim() } - 1,
         action: exists ? 'done' : 'combine',
-        vqsr_vcf: vqsrVcf(sheet.baseName),
-        // a compose or copy writes its output in one step, so if the VQSR VCF exists it's complete
-        vqsr_vcf_done: file(vqsrVcf(sheet.baseName)).exists(),
-        dataset_vcfs_done: planDatasetVcfs(sheet).every { _vds, plan -> plan.done },
+        vqsr_checkpoint: vqsrCheckpoint(sheet.baseName),
+        vqsr_checkpoint_done: checkpoint_done,
+        dataset_vcfs_done: dataset_vcfs_done,
+        from_checkpoint: params.vqsr && (checkpoint_done || !dataset_vcfs_done),
         // keyed by the VDS name, so a retry finds the plan and report of its earlier attempt
         temp_dir: tempRoot(),
         report: "${tempRoot()}/combine_reports/${sheet.baseName}.json",
@@ -259,11 +282,11 @@ def planDensify(combine_plan) {
         vds: combine_plan.output,
         checkpoint: "${dir}/${name}_checkpoint.mt",
         mt: "${dir}/${name}.mt",
-        // header per shard: each shard is a valid VCF, for processing shard by shard
+        // sites-only shards, a header each: each shard is a valid VCF, for processing shard by shard
         sites_only: "${dir}/${name}.vcf.bgz",
-        // separate header: the shards concatenate, after the header, into one VCF
+        // sites-only shards, separate header: the shards concatenate, after the header, into one VCF
         separate_header: "${dir}/${name}_separate.vcf.bgz",
-        // fragments of a genotypes-inclusive VCF representation
+        // whole fragments, a header each: the same sites as the sites-only shards, with every SG's genotypes
         whole_fragments: "${dir}/${name}_full.vcf.bgz",
         run_dir: combine_plan.run_dir,
     ]
@@ -271,8 +294,8 @@ def planDensify(combine_plan) {
 
 /*
  * Where VQSR on a densified VDS composes the sites-only VCF its models are trained on: in the temp bucket, named for
- * the VDS. It must share a bucket with the separate-header shards it's composed from. VQSR's product is the VQSR VCF
- * (vqsrVcf()), joined from the annotated whole fragments.
+ * the VDS. It must share a bucket with the separate-header shards it's composed from. VQSR's product is the VQSR
+ * checkpoint: the annotated fragments in checkpoint_dir, and the manifest listing them, at checkpoint.
  */
 def planVqsr(densify_plan) {
     def name = densify_plan.name
@@ -280,26 +303,34 @@ def planVqsr(densify_plan) {
     return densify_plan + [
         composed: "${dir}/${name}_sites_only.vcf.bgz",
         compose_temp: "${dir}/compose_intermediates",
-        vqsr_vcf: vqsrVcf(name),
+        checkpoint_dir: vqsrCheckpointDir(name),
+        checkpoint: vqsrCheckpoint(name),
     ]
 }
 
 /*
- * One VCF per dataset with SGs in the sheet: the VQSR VCF, cut down to the dataset's SGs and the sites where they
- * have a non-reference allele. Written to the dataset's bucket (<output_root>/<dataset> for local runs), named for
- * the VDS. Its index is uploaded first, and an upload writes its object in one step, so if the VCF exists, an earlier
- * run finished it. Returns [[VDS name, plan]].
- * metamist_project is the dataset's own project, where its VCF is registered.
+ * One VCF per dataset with SGs in the sheet: its dataset fragments, the VQSR checkpoint's annotated fragments cut down
+ * to the dataset's SGs and the sites where they have a non-reference allele, joined in genomic order. Written to the
+ * dataset's bucket (<output_root>/<dataset> for local runs), named for the VDS. Its index is copied there first, and a
+ * copy writes its object in one step, so if the VCF exists, an earlier run finished it. Returns [[VDS name, plan]].
+ * metamist_project is the dataset's own project, where its VCF is registered. temp_dir is where it's composed, in the
+ * dataset's temp bucket, as a compose can't cross buckets, and fragment_dir is where its dataset fragments are
+ * written; both are named for the VDS, and left to the bucket's lifecycle rules.
  *
  * A seqr_vcf dataset's plan also has seqr_output, beside the VCF: the same VCF, with each SG's sample renamed to
  * its participant ID (checkSeqrParticipants()). Its index is written last, so if that exists, the VCF is done.
+ *
+ * make_vcf and make_seqr are what's missing, and so what's to be made: the dataset VCF, and the seqr VCF (never, for
+ * a dataset without one). Everything downstream reads them, rather than working it out from done and seqr_done.
  */
 def planDatasetVcfs(sheet) {
     def vds = sheet.baseName
     def by_dataset = sheet.splitCsv(header: true, sep: '\t').groupBy { row -> row.dataset }
     by_dataset.collect { dataset, rows ->
-        def root = params.output_root ? "${uriOf(file(params.output_root))}/${dataset}" : bucketOf(dataset)
-        def output = "${root}/joint_vcf/${params.sequencing_type}/${vds}.vcf.bgz"
+        def root = datasetBucketOf(dataset)
+        def output = "${root}/${params.sequencing_type}/joint_vcf/${vds}.vcf.bgz"
+        def temp_dir = "${datasetTempRootOf(dataset)}/dataset_vcf/${vds}"
+        def done = file(output).exists()
         def plan = [
             name: "${vds}_${dataset}",
             dataset: dataset,
@@ -307,17 +338,59 @@ def planDatasetVcfs(sheet) {
             // sorted, as the sample order is the VCF's
             sgs: rows.collect { row -> row.sg_id }.toSorted(),
             final_output: output,
-            done: file(output).exists(),
+            done: done,
+            make_vcf: !done,
+            make_seqr: false,
+            temp_dir: temp_dir,
+            fragment_dir: "${temp_dir}/fragments",
         ]
         if (dataset in seqrDatasets()) {
-            def seqr_output = "${root}/joint_vcf/${params.sequencing_type}/${vds}_seqr.vcf.bgz"
+            def seqr_output = "${root}/${params.sequencing_type}/joint_vcf/${vds}_seqr.vcf.bgz"
+            def seqr_done = file("${seqr_output}.tbi").exists()
             plan += [
                 seqr_output: seqr_output,
                 participants: rows.collectEntries { row -> [row.sg_id, row.participant] },
-                seqr_done: file("${seqr_output}.tbi").exists(),
+                seqr_done: seqr_done,
+                make_seqr: !seqr_done,
             ]
         }
         [vds, plan]
+    }
+}
+
+/*
+ * What's to be made of a dataset's plan (planDatasetVcfs()), as its route: 'done' if its VCF, and its seqr VCF if it
+ * gets one, exist; else 'split' if a VQSR checkpoint will be there to split them from (planCombine(): never without
+ * --vqsr); else, if its VCF exists, 'reheader', as the seqr VCF can be made from it (REHEADER_VCF); else 'none':
+ * without --vqsr, there's nothing to make the dataset VCF from.
+ */
+def routeDatasetVcf(plan, from_checkpoint) {
+    def route = 'none'
+    if (!plan.make_vcf && !plan.make_seqr) {
+        route = 'done'
+    }
+    else if (from_checkpoint) {
+        route = 'split'
+    }
+    else if (!plan.make_vcf) {
+        route = 'reheader'
+    }
+    plan + [route: route]
+}
+
+/*
+ * A VQSR checkpoint, in chunks of split_fragments_per_job annotated fragments, each with the datasets to split them
+ * into (the plans routed 'split'): [[VDS name, chunk index, [[position in the checkpoint, annotated fragment URI]],
+ * [[dataset, fragment_dir, sgs]]]], in genomic order.
+ */
+def splitChunks(vds, checkpoint, plans) {
+    def manifest = checkpoint.toString()
+    def dir = manifest.substring(0, manifest.lastIndexOf('/'))
+    def names = file(manifest).readLines().collect { line -> line.trim() }.findAll { line -> line }
+    def datasets = plans.collect { plan -> [dataset: plan.dataset, fragment_dir: plan.fragment_dir, sgs: plan.sgs] }
+    def batches = (0..<names.size()).collate(params.split_fragments_per_job)
+    (0..<batches.size()).collect { index ->
+        [vds, index, batches[index].collect { position -> [position, "${dir}/${names[position]}".toString()] }, datasets]
     }
 }
 
@@ -331,12 +404,14 @@ workflow {
     // [sheet, base_vds.txt, registered_vds.txt]
     def built = BUILD_SAMPLESHEET(metamistProject(), params.sequencing_type, cohorts, refresh, runDir())
 
-    def planned = built
+    def combine_plans = built
         .map { sheet, base, registered ->
             checkSeqrParticipants(sheet)
             def registered_vds = registered.readLines()*.trim().findAll { path -> path }
             [sheet, planCombine(sheet, base.text.trim() ?: null, registered_vds, refresh, params.force)]
         }
+
+    def planned = combine_plans
         .branch { _sheet, plan ->
             done: plan.action == 'done'
             combine: true
@@ -382,27 +457,31 @@ workflow {
 
     COMBINE(planned.combine, hail_lib, cluster, registration)
 
-    // a VDS is densified, whether made by this run or already there, unless its VQSR VCF, or every dataset's VCF of
-    // it, exists
+    // a VDS is densified, whether made by this run or already there, unless its VQSR checkpoint, or every dataset's
+    // VCF of it, exists. A checkpoint is looked for first, as a seqr VCF missing beside an existing dataset VCF is
+    // made from it
     def vds_plans = planned.done.map { _sheet, plan -> plan }
         .mix(COMBINE.out.plan)
         .branch { plan ->
+            vqsr_checkpoint_done: plan.vqsr_checkpoint_done
             dataset_vcfs_done: plan.dataset_vcfs_done
-            vqsr_vcf_done: plan.vqsr_vcf_done
             todo: true
         }
 
+    vds_plans.vqsr_checkpoint_done.subscribe { plan ->
+        log.info(
+            "${plan.vqsr_checkpoint} exists: ${plan.output} isn't densified, and the dataset VCFs are split from its " +
+            "annotated fragments"
+        )
+    }
     vds_plans.dataset_vcfs_done.subscribe { plan ->
         log.info("Every dataset VCF of ${plan.output} already exists: it isn't densified")
-    }
-    vds_plans.vqsr_vcf_done.subscribe { plan ->
-        log.info("${plan.vqsr_vcf} already exists: ${plan.output} isn't densified, and the dataset VCFs are subset from it")
     }
 
     DENSIFY(vds_plans.todo.map { plan -> planDensify(plan) }, hail_lib, cluster)
 
     def vqsr = [
-        fragments_per_job: params.vqsr_fragments_per_job,
+        shards_per_job: params.vqsr_shards_per_job,
         annotate_fragments_per_job: params.annotate_fragments_per_job,
         snp_filter_level: params.snp_filter_level,
         indel_filter_level: params.indel_filter_level,
@@ -421,42 +500,75 @@ workflow {
 
     VQSR(densified, vqsr)
 
-    // [VDS name, its VQSR VCF]: made by this run, or already there. Without --vqsr, no dataset VCFs are made
-    def vqsr_vcfs = vds_plans.vqsr_vcf_done
+    // [VDS name, its VQSR checkpoint's manifest]: made by this run, or already there. Without --vqsr, no dataset VCFs
+    // are made
+    def checkpoints = vds_plans.vqsr_checkpoint_done
         .filter { _plan -> params.vqsr }
-        .map { plan -> [plan.name, plan.vqsr_vcf] }
-        .mix(VQSR.out.vcf)
+        .map { plan -> [plan.name, plan.vqsr_checkpoint] }
+        .mix(VQSR.out.checkpoint)
 
-    def dataset_plans = built
-        .flatMap { sheet, _base, _registered -> planDatasetVcfs(sheet) }
-        .branch { _vds, plan ->
-            done: plan.done
-            todo: true
-        }
-
-    dataset_plans.done.subscribe { _vds, plan ->
-        log.info("${plan.final_output} already exists: the ${plan.dataset} VCF is already done")
+    // [VDS name, dataset plan], each routed (routeDatasetVcf()) by what's to be made of it
+    def dataset_plans = combine_plans.flatMap { sheet, combine_plan ->
+        planDatasetVcfs(sheet).collect { vds, plan -> [vds, routeDatasetVcf(plan, combine_plan.from_checkpoint)] }
     }
 
-    // each missing dataset VCF, from its VDS's VQSR VCF
-    SUBSET_DATASET_VCF(dataset_plans.todo.combine(vqsr_vcfs, by: 0).map { _vds, plan, vcf -> [plan, vcf] })
-
-    // only the VCFs this run made: an existing one was registered by the run that made it
-    REGISTER_DATASET_VCF(SUBSET_DATASET_VCF.out.filter { _plan, _vcf -> params.register }, registration)
-
-    // seqr VCFs: from each seqr_vcf dataset's VCF, made by this run or already there
-    def seqr_plans = dataset_plans.done
-        .map { _vds, plan -> [plan, plan.final_output] }
-        .mix(SUBSET_DATASET_VCF.out)
-        .filter { plan, _vcf -> plan.seqr_output }
-        .branch { plan, _vcf ->
-            done: plan.seqr_done
-            todo: true
+    dataset_plans.subscribe { _vds, plan ->
+        if (plan.done) {
+            log.info("${plan.final_output} already exists: the ${plan.dataset} VCF is already done")
         }
-
-    seqr_plans.done.subscribe { plan, _vcf ->
-        log.info("${plan.seqr_output} already exists: the ${plan.dataset} seqr VCF is already done")
+        if (plan.seqr_done) {
+            log.info("${plan.seqr_output} already exists: the ${plan.dataset} seqr VCF is already done")
+        }
     }
 
-    REHEADER_VCF(seqr_plans.todo)
+    def routed = dataset_plans.branch { _vds, plan ->
+        split: plan.route == 'split'
+        reheader: plan.route == 'reheader'
+    }
+
+    // the VQSR checkpoint's annotated fragments, in chunks, each split into every dataset missing a dataset or seqr VCF
+    def split_chunks = routed.split
+        .groupTuple()
+        .join(checkpoints)
+        .flatMap { vds, plans, checkpoint -> splitChunks(vds, checkpoint, plans) }
+    SPLIT_DATASET_FRAGMENTS(split_chunks)
+
+    // each dataset's fragments, in genomic order: [[VDS name, dataset], [[position, name, header_size, data_size]]]
+    def dataset_fragments = SPLIT_DATASET_FRAGMENTS.out.fragments
+        .flatMap { vds, _chunk, rows ->
+            rows.splitCsv(sep: '\t').collect { row ->
+                def fragment = [position: row[1].toInteger(), name: row[2], header_size: row[3].toLong(), data_size: row[4].toLong()]
+                [[vds, row[0]], fragment]
+            }
+        }
+        .groupTuple()
+        .map { key, fragments -> [key, fragments.toSorted { fragment -> fragment.position }] }
+
+    // each dataset's header, from the first chunk: every chunk writes the same ones. A lone header is a lone path,
+    // hence the flatten
+    def dataset_headers = SPLIT_DATASET_FRAGMENTS.out.headers
+        .filter { _vds, chunk, _headers -> chunk == 0 }
+        .flatMap { vds, _chunk, headers ->
+            [headers].flatten().collect { header -> [[vds, header.name.replaceFirst(/\.header\.vcf$/, '')], header] }
+        }
+
+    // each split dataset's VCF and seqr VCF, whichever are missing
+    COMPOSE_DATASET_VCF(
+        routed.split
+            .map { vds, plan -> [[vds, plan.dataset], plan] }
+            .join(dataset_headers)
+            .join(dataset_fragments)
+            .map { _key, plan, header, fragments -> [plan, header, fragments] }
+    )
+
+    // only the dataset VCFs this run made: an existing one was registered by the run that made it
+    REGISTER_DATASET_VCF(
+        COMPOSE_DATASET_VCF.out
+            .filter { plan -> params.register && plan.make_vcf }
+            .map { plan -> [plan, plan.final_output] },
+        registration,
+    )
+
+    // a missing seqr VCF beside an existing dataset VCF, when there's no VQSR checkpoint to compose it from
+    REHEADER_VCF(routed.reheader.map { _vds, plan -> [plan, plan.final_output] })
 }

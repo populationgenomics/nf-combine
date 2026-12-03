@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 
-"""Hail script, run on the Dataproc cluster by submit_hail.py: one VDS -> a dense MT and two sites-only VCFs.
+"""Hail script, run on the Dataproc cluster by submit_hail.py: one VDS -> a dense MT and three VCF exports.
 
 Ported from cpg-flow-seqr-loader's CreateDenseMtFromVdsWithHail stage (scripts/densify_VDS_to_MT.py):
 - the VDS is read on the densify intervals, densified, and filtered to variant sites, then checkpointed
 - GATK-style INFO fields are computed and multiallelics are split, each split row keeping only its own alt's
   allele-specific INFO, giving the dense MT
-- the MT's rows are exported twice, as a directory of sites-only VCF shards:
+- the MT is exported as a directory of whole fragments, each a valid VCF with every SG's genotypes
+- the MT's rows are exported twice, as a directory of sites-only shards:
   - header per shard: each shard is a valid VCF, so the shards can be processed on their own (VEP, VQSR)
   - separate header: the shards concatenate, after the header, into one VCF (e.g. for VQSR training)
 
-Each export writes a shard-manifest.txt into its directory, listing the shards.
+The nth whole fragment holds the same sites as the nth sites-only shard. Each export writes a shard-manifest.txt into
+its directory, listing its shards or fragments.
 
 Each step is skipped if its output is complete, so a rerun resumes. The checkpoint and the MT are intermediate
 outputs in the temp bucket, kept only for that.
@@ -46,6 +48,31 @@ PER_ALT_INFO_FIELDS = [
 # INFO arrays that describe the whole site, kept as they are on each split row
 SITE_ARRAY_INFO_FIELDS = ['SB']
 
+# Entry fields exported in the whole fragments. sparse_split_multi rebuilds GT, PGT, AD, PL and GQ for each split
+# row from the local fields; DP, PID and PS describe the sample, not an allele, so hold on any row
+EXPORTED_ENTRY_FIELDS = ['GT', 'GQ', 'DP', 'AD', 'PL', 'PGT', 'PID', 'PS']
+# Entry fields left out of the whole fragments, as sparse_split_multi copies them onto each split row unchanged:
+# - PG, GP: Number=G, indexed by the sample's own gVCF alleles (<NON_REF> included), not the site's or the row's
+# - SB: the sample's strand bias, summed over all its alts, so not this row's alt's (already in INFO SB, FS, SOR)
+# - MIN_DP, RGQ: reference block fields
+# As GATK's GenotypeGVCFs, which drops SB and MIN_DP from its genotypes
+UNSPLIT_ENTRY_FIELDS = ['SB', 'PG', 'GP', 'MIN_DP', 'RGQ']
+
+# FORMAT header lines for the entry arrays. Hail sets a field's Number from its type, so every array is Number=.,
+# and htslib warns that PL should be Number=G. A field missing from the MT is left out of the header
+FORMAT_METADATA = {
+    'AD': {
+        'Number': 'R',
+        'Type': 'Integer',
+        'Description': 'Allelic depths for the ref and alt alleles in the order listed',
+    },
+    'PL': {
+        'Number': 'G',
+        'Type': 'Integer',
+        'Description': 'Normalized, Phred-scaled likelihoods for genotypes as defined in the VCF specification',
+    },
+}
+
 
 def get_arguments() -> argparse.Namespace:
     """Parses the command line, as built by the DENSIFY process.
@@ -58,9 +85,9 @@ def get_arguments() -> argparse.Namespace:
     parser.add_argument('--intervals', required=True, help='Regions BED to read the VDS on')
     parser.add_argument('--checkpoint', required=True, help='MT checkpoint written after densifying')
     parser.add_argument('--out', required=True, help='The dense MT to write')
-    parser.add_argument('--sites_only', required=True, help='Directory of header-per-shard sites-only VCFs')
-    parser.add_argument('--separate_header', required=True, help='Directory of separate-header sites-only VCFs')
-    parser.add_argument('--whole_fragments', required=True, help='Directory of header-per-shard full VCFs')
+    parser.add_argument('--sites_only', required=True, help='Directory of header-per-shard sites-only shards')
+    parser.add_argument('--separate_header', required=True, help='Directory of separate-header sites-only shards')
+    parser.add_argument('--whole_fragments', required=True, help='Directory of whole fragments, with genotypes')
     return parser.parse_args()
 
 
@@ -166,16 +193,43 @@ def select_split_allele(mt: hl.MatrixTable) -> hl.MatrixTable:
     return mt.annotate_rows(info=info.annotate(**selected))
 
 
-def export_vcf_shards(sites: hl.Table | hl.MatrixTable, out_dir: str, parallel: str) -> None:
-    """Exports a VCF as a directory of shards, unless an earlier attempt finished it.
+def drop_unsplit_entries(mt: hl.MatrixTable) -> hl.MatrixTable:
+    """Drops the entry fields that sparse_split_multi doesn't split, which would be wrong on a split row.
 
-    The shard manifest is written last, so a directory without one is a partial export, which is removed
+    Done at export rather than in annotate_and_split, so a dense MT written by an earlier attempt is exported the
+    same way.
+
+    Args:
+        mt: The split MT.
+
+    Returns:
+        The MT, with only the entry fields that hold on a split row.
+
+    Raises:
+        ValueError: If the MT has an entry field not known to be split or unsplit.
+    """
+    unknown = sorted(set(mt.entry) - set(EXPORTED_ENTRY_FIELDS) - set(UNSPLIT_ENTRY_FIELDS))
+    if unknown:
+        raise ValueError(f'Entry fields neither split nor known to be unsplit, so not exported: {unknown}')
+    return mt.drop(*[field for field in UNSPLIT_ENTRY_FIELDS if field in mt.entry])
+
+
+def export_vcf_shards(
+    sites: hl.Table | hl.MatrixTable,
+    out_dir: str,
+    parallel: str,
+    metadata: dict | None = None,
+) -> None:
+    """Exports a VCF as a directory of sites-only shards or whole fragments, unless an earlier attempt finished it.
+
+    The manifest is written last, so a directory without one is a partial export, which is removed
     before exporting again.
 
     Args:
         sites: The HT/MT's rows.
         out_dir: The directory to write.
         parallel: Hail's export_vcf parallel mode, 'header_per_shard' or 'separate_header'.
+        metadata: Header lines' Number, Type and Description, as Hail's export_vcf takes them.
     """
     if to_path(f'{out_dir}/{SHARD_MANIFEST}').exists():
         logger.info(f'Reusing {out_dir}, written by an earlier attempt')
@@ -183,12 +237,12 @@ def export_vcf_shards(sites: hl.Table | hl.MatrixTable, out_dir: str, parallel: 
     if to_path(out_dir).exists():
         logger.info(f'Removing the partial export at {out_dir}')
         to_path(out_dir).rmtree()
-    logger.info(f'Writing sites-only VCF shards ({parallel}) to {out_dir}')
-    hl.export_vcf(sites, out_dir, tabix=True, parallel=parallel)
+    logger.info(f'Writing a VCF export ({parallel}) to {out_dir}')
+    hl.export_vcf(sites, out_dir, tabix=True, parallel=parallel, metadata=metadata)
 
 
 def main() -> None:
-    """Writes the dense MT, then both sites-only VCF exports, reusing whatever an earlier attempt finished."""
+    """Writes the dense MT, then its whole fragments and both sites-only shard exports, reusing what's finished."""
     args = get_arguments()
     hl.init(default_reference='GRCh38')
 
@@ -204,11 +258,16 @@ def main() -> None:
         logger.info(f'Writing the dense MT to {args.out}')
         annotate_and_split(mt).write(args.out, overwrite=True)
 
-    # read the whole MT in, and generate
+    # the whole fragments, with genotypes
     whole_vcf = hl.read_matrix_table(args.out)
-    export_vcf_shards(whole_vcf, args.whole_fragments, parallel='header_per_shard')
+    export_vcf_shards(
+        drop_unsplit_entries(whole_vcf),
+        args.whole_fragments,
+        parallel='header_per_shard',
+        metadata={'format': FORMAT_METADATA},
+    )
 
-    # then write sites-only representations for VQSR training and application
+    # then the sites-only shards, for VQSR training and application
     sites = whole_vcf.rows()
     export_vcf_shards(sites, args.sites_only, parallel='header_per_shard')
     export_vcf_shards(sites, args.separate_header, parallel='separate_header')

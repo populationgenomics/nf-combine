@@ -159,6 +159,17 @@ def test_main_writes_an_empty_base_when_there_is_none(monkeypatch):
         assert handle.read() == ''
 
 
+def test_force_writes_an_empty_base_without_checking_the_vds(monkeypatch, missing):
+    response = {'cohorts': [cohort('COH1', [sg('CPG1')])], 'project': {'analyses': [vds(3, 'gs://b/one.vds')]}}
+    monkeypatch.setattr(build_samplesheet, 'query', lambda _query, variables: response)  # noqa: ARG005
+    missing.add('gs://b/one.vds')
+    build_samplesheet.main(PROJECT, 'genome', ['COH1'], [], force=True)
+    with open('base_vds.txt') as handle:
+        assert handle.read() == ''
+    with open('registered_vds.txt') as handle:
+        assert handle.read() == 'gs://b/one.vds\n'
+
+
 def test_every_missing_input_is_reported_at_once(missing):
     rows = build_rows([cohort('COH1', [sg('CPG1'), sg('CPG2'), sg('CPG3')])], 'genome')
     missing.update(

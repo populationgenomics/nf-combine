@@ -15,11 +15,13 @@ process BUILD_SAMPLESHEET {
 
     script:
     def refresh_ids = refresh ? "--refresh ${refresh.join(' ')}" : ''
+    // a fresh build has no base VDS, so none is looked up or checked
+    def force = params.force ? '--force' : ''
     """
     build_samplesheet.py \\
         --project ${project} \\
         --sequencing-type ${sequencing_type} \\
-        --cohorts ${cohorts.join(' ')} ${refresh_ids}
+        --cohorts ${cohorts.join(' ')} ${refresh_ids} ${force}
     """
 
     // task.ext.fixtures, set from config in the stub tests, is a directory holding all three outputs

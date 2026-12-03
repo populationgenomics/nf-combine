@@ -6,20 +6,20 @@ The VDS is then densified into VCF exports, filtered with VQSR, and split into o
 It's a Nextflow (≥ 26.04, strict syntax) pipeline. Small tasks run on Google Batch, and the combine and densify
 each run on their own ephemeral Dataproc cluster. It can be tested offline with stub runs.
 
-The pipeline is an adaptation of `cpg-seqera-trial-workflows/workflows/cohort_demo`, which provides the 
+The pipeline is an adaptation of `cpg-seqera-trial-workflows/workflows/cohort_demo`, which provides the
 Hail script and the Dataproc submitter. Densify, VQSR and the compose steps are ported from
 `cpg-flow-seqr-loader`. Everything around them follows the conventions of `nf-align`.
 
 Terms are defined in [GLOSSARY.md](../GLOSSARY.md), [RISKS.md](RISKS.md) lists what may bite later.
-[PROCESS.md](PROCESS.md) walks through every step in plain language, with the reasons behind the complex ones, and
-[WORKFLOW.md](WORKFLOW.md) has diagrams of the same flow.
+[PROCESS.md](PROCESS.md) walks through every step in plain language, with the reasons behind the complex ones.
 
 ## Scope of a run
 
 A run writes and registers one VDS in one dataset, for one sequencing type. Its cohorts may contain SGs from
-multiple datasets, so long as the service account running the pipeline has permission to query metamist for 
+multiple datasets, so long as the service account running the pipeline has permission to query metamist for
 all the included cohorts, and read access to the relevant buckets. Each of those datasets also gets its own VCF,
-written to its own bucket, so the service account needs write access to those buckets as well.
+composed in its own temp bucket and copied to its own bucket, so the service account needs write access to both of
+those buckets, for every dataset, as well.
 
 | param                                                   | meaning                                                                                                                                                                                                                                                                     |
 |---------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -32,10 +32,11 @@ written to its own bucket, so the service account needs write access to those bu
 | `force`                                                 | default `false`. Makes a fresh build: no base VDS is used and any saved combiner plan is discarded. Can't be combined with `base_vds`                                                                                                                                       |
 | `refresh`                                               | optional list of SG IDs to refresh. Refreshing is the removal of gVCF content, followed by re-adding from the same source path. Typically done when the SG should be included, but a gVCF was truncated/malformed                                                           |
 | `genome_combiner_intervals`, `exome_combiner_intervals` | the regions BED the combiner partitions on, chosen by `sequencing_type`. Both default to variant-balanced BEDs under `gs://cpg-common-main/rd_references/` (1000 intervals for genome, 500 for exome). The run refuses to start if the one for its sequencing type is unset |
-| `genome_densify_intervals`, `exome_densify_intervals`   | the coarser BEDs (500 for genome, 100 for exome) the VDS is read on when densifying. They set the dense MT's partitions, and so the number of shards in each VCF export. Must be `gs://` paths                                                                              |
+| `genome_densify_intervals`, `exome_densify_intervals`   | the coarser BEDs (500 for genome, 100 for exome) the VDS is read on when densifying. They set the dense MT's partitions, so the number of sites-only shards and whole fragments. Must be `gs://` paths                                                                      |
 | `seqr_vcf`                                              | optional list of datasets whose VCF is also written with participant IDs as the sample names, as `<name>_seqr.vcf.bgz`, indexed. Each of their SGs needs a participant ID, and no two can share one                                                                         |
-| `vqsr`                                                  | default `true`. If `false`, the run stops after densifying                                                                                                                                                                                                                  |
-| `vqsr_fragments_per_job`, `annotate_fragments_per_job`  | how many shards each VQSR task, and each task copying VQSR's results onto the whole fragments, handles. Both default to 100                                                                                                                                                 |
+| `vqsr`                                                  | default `true`. If `false`, there's no VQSR, and no dataset VCF is split, even from an existing VQSR checkpoint. A seqr VCF missing beside an existing dataset VCF is still made, by `REHEADER_VCF`                                                                         |
+| `vqsr_shards_per_job`, `annotate_fragments_per_job`     | how many sites-only shards each VQSR task handles, and how many whole fragments each task copying VQSR's results onto them handles. Both default to 30                                                                                                                      |
+| `split_fragments_per_job`                               | how many annotated fragments each task splitting them into dataset fragments handles. Defaults to 30                                                                                                                                                                        |
 | `snp_filter_level`, `indel_filter_level`, `vqsr_*`      | VQSR's truth-sensitivity filter levels (99.8 and 99.0), and its resource VCFs, as in `cpg-flow-seqr-loader`                                                                                                                                                                 |
 | `target_records`, `branch_factor`, `gvcf_batch_size`    | combiner tuning, with the same defaults for both sequencing types                                                                                                                                                                                                           |
 | `register`                                              | default `true`. If `false`, the VDS and dataset VCFs are written but not registered                                                                                                                                                                                         |
@@ -55,19 +56,22 @@ written to its own bucket, so the service account needs write access to those bu
                                                               └─ COMBINE (Dataproc, then register) ─────┤
                                                                                                         ▼
                                   run records ◀─ DENSIFY (Dataproc) ◀─ planDensify ◀─ VDS, new or existing,
-                                                                                      unless its VQSR VCF, or all
-                                                     │                                dataset VCFs, exist
+                                                                                      unless its VQSR checkpoint, or
+                                                     │                                all dataset VCFs, exist
                                                      ▼
-                         dense MT, sites-only VCF shards (two layouts), whole-VCF fragments
+                         dense MT, sites-only shards (two layouts), whole fragments
                                                      │ --vqsr
                                                      ▼
-                         VQSR ─▶ VQSR VCF (every sample) ◀─ or an existing one
+                         VQSR ─▶ VQSR checkpoint: annotated fragments + manifest ◀─ or an existing one
                                        │
                                        ▼
-                         SUBSET_DATASET_VCF ─▶ one VCF per dataset, unless it exists
-                                                     │ --seqr_vcf
-                                                     ▼
-                         REHEADER_VCF ─▶ participant-named VCF per listed dataset
+                         SPLIT_DATASET_FRAGMENTS ─▶ dataset fragments, in each dataset's temp bucket
+                                       │
+                                       ▼
+                         COMPOSE_DATASET_VCF ─▶ one VCF per dataset (and a participant-named one per
+                                                --seqr_vcf dataset), unless it exists
+
+        an existing dataset VCF, its seqr VCF missing, and no checkpoint ─▶ REHEADER_VCF ─▶ participant-named VCF
 ```
 
 Everything that can fail cheaply fails before any cluster starts.
@@ -84,8 +88,8 @@ Everything that can fail cheaply fails before any cluster starts.
   error.
 - Each row records the SG's participant's primary external ID (`participant`). It names the samples in the
   seqr VCFs (`seqr_vcf`).
-- Each row records the SG's own dataset (its project, without `-test`). It splits the VQSR-annotated VCF into
-  one VCF per dataset (`SUBSET_DATASET_VCF`).
+- Each row records the SG's own dataset (its project, without `-test`). It splits the annotated fragments into
+  each dataset's fragments (`SPLIT_DATASET_FRAGMENTS`).
 - The sheet is named for the VDS it makes:
   `<hash>_<count>.tsv`. The hash is the first 38 hex characters of the SHA-256 of the sorted SG IDs, joined,
   then `refresh:` and the sorted refresh IDs if there are any. The hash reaches `main.nf` through the sheet's filename.
@@ -100,7 +104,7 @@ Everything that can fail cheaply fails before any cluster starts.
   allowed values, not both `force` and `base_vds`, and combiner intervals for the sequencing type.
 - Each `refresh` ID must be in the sheet.
 - The base VDS: none with `force`, else `base_vds`, else the discovered one. It must exist.
-- The output: `<dataset bucket, or output_root>/vds/<sequencing_type>/<sheet name>.vds`.
+- The output: `<dataset bucket, or output_root>/<sequencing_type>/vds/<sheet name>.vds`.
 - The output must not exist, unless it's registered:
 
   | exists | registered | outcome                                                     |
@@ -111,19 +115,24 @@ Everything that can fail cheaply fails before any cluster starts.
 
   Registration isn't checked with `--register false`: such a run never registers what it writes.
 
-- Whether every dataset VCF of the VDS (`<dataset bucket>/joint_vcf/<sequencing_type>/<name>.vcf.bgz`) exists. If
+- Whether every dataset VCF of the VDS (`<dataset bucket>/<sequencing_type>/joint_vcf/<name>.vcf.bgz`) exists. If
   they all do, the VDS isn't densified (logged), and so there's no VQSR either.
-- Whether the VDS's VQSR VCF (`<temp bucket>/nf-combine/vqsr/<name>.vcf.bgz`) exists. If it does, the VDS
-  isn't densified (logged), and the missing dataset VCFs are cut from it.
+- Whether the VDS's VQSR checkpoint (its manifest,
+  `<temp bucket>/<sequencing_type>/nf-combine/vqsr/<name>/annotated/manifest.txt`) exists. If it does, the VDS isn't
+  densified (logged), and the missing dataset and seqr VCFs are split from it.
+  The manifest is trusted: the annotated fragments it lists aren't checked.
+- Each dataset's route: done (its VCF, and its seqr VCF if it gets one, exist), split from the VQSR checkpoint (one
+  exists, or VQSR makes one), reheadered (its VCF exists, its seqr VCF doesn't, and there's no checkpoint, or `vqsr`
+  is off), or nothing (without `vqsr`) (`routeDatasetVcf`).
 
 ### 3. Combine (`COMBINE`, `bin/submit_hail.py`, `bin/combiner.py`)
 
 A submitter task creates the Dataproc cluster (named `combine-<ar-guid>-<random>`) and runs the Hail script
 on it. When the job finishes, or the task receives SIGTERM, it tears the cluster down. The pipeline doesn't
 use spot VMs at all, because Nextflow can't exempt a single process from spot. The task gets one retry, which
-resumes from the combiner plan saved at `<temp bucket>/nf-combine/combiner_plan/<key>.json`. `<key>` is
-`<name>_<base hash>`: `<name>` is the VDS filename without `.vds`, and `<base hash>` is the first 8 hex characters
-of the SHA-256 of the base VDS path. With no base, `<key>` is just `<name>`. The combiner's temp files
+resumes from the combiner plan saved at `<temp bucket>/<sequencing_type>/nf-combine/combiner_plan/<key>.json`.
+`<key>` is `<name>_<base hash>`: `<name>` is the VDS filename without `.vds`, and `<base hash>` is the first 8 hex
+characters of the SHA-256 of the base VDS path. With no base, `<key>` is just `<name>`. The combiner's temp files
 (`combiner_temp/<key>`) and the removal VDS (below) use the same key.
 
 *Why the base is in the key:* the base is the newest registered VDS at the time of the run, so a rerun of the same
@@ -140,15 +149,15 @@ The Hail script:
 - removes refreshed SGs that are in the base VDS
 - adds the sheet's SGs that the base lacks, which includes the refreshed ones, from their gVCFs
 - writes a report of the base VDS used and the SGs added, removed and refreshed, to
-  `<temp bucket>/nf-combine/combine_reports/<name>.json`
+  `<temp bucket>/<sequencing_type>/nf-combine/combine_reports/<name>.json`
 
 Refresh IDs that aren't in the base VDS, and all refresh IDs in a fresh build, produce a warning and are
 treated as ordinary additions.
 
 Removal comes first, and drops any alleles only the removed SGs carried. If there's nothing to add, the
 result is written straight to the VDS path. Otherwise it's written to
-`<temp bucket>/nf-combine/combiner_removal/<key>.vds` and becomes the combiner's base. Because the base has
-changed, any saved plan is discarded. A retry that finds that VDS complete skips the removal and resumes the
+`<temp bucket>/<sequencing_type>/nf-combine/combiner_removal/<key>.vds` and becomes the combiner's base. Because the
+base has changed, any saved plan is discarded. A retry that finds that VDS complete skips the removal and resumes the
 plan.
 
 ### 4. Registration
@@ -160,8 +169,8 @@ path, so there's no asynchronous publish to wait for. It creates a `vds` analysi
 
 ### 5. Densify (`DENSIFY`, `bin/submit_hail.py`, `bin/densify.py`)
 
-Every VDS is densified, whether this run combined it or it already existed, unless every dataset VCF of it already
-exists (`planCombine`). This is a port of
+Every VDS is densified, whether this run combined it or it already existed, unless its VQSR checkpoint, or every
+dataset VCF of it, already exists (`planCombine`). This is a port of
 `cpg-flow-seqr-loader`'s `CreateDenseMtFromVdsWithHail` stage. The task has the same shape as `COMBINE`. A submitter
 task creates a cluster (named `densify-<ar-guid>-<random>`), with the same `dataproc_*` settings as the combine,
 runs the Hail script on it, and tears it down. The task gets one retry. The helpers the script imports
@@ -175,41 +184,63 @@ The Hail script:
   its own alt. Hail's split copies the whole site's arrays onto every row, and GATK reads the first value, so
   without this every row would get the first alt's values. No INFO field is pipe-delimited, as VQSR can't parse
   them.
-- writes the dense MT, then exports it three times, each as a directory of shards in partition order:
-  - sites-only, a header per shard: each shard is a valid VCF on its own, for VQSR's per-shard steps
-  - sites-only, separate header: the header and the shards join into one VCF, to train VQSR's models
-  - whole fragments, a header per shard, with genotypes: VQSR's results are copied onto these, and they're split
-    into the dataset VCFs
+- writes the dense MT, then exports it three times, each as a directory of VCFs in partition order:
+  - sites-only shards, a header each: each shard is a valid VCF on its own, for VQSR's per-shard steps
+  - sites-only shards, separate header: the header and the shards join into one VCF, to train VQSR's models
+  - whole fragments, a header each, with genotypes: VQSR's results are copied onto these, and the annotated
+    fragments are split into the dataset VCFs
 
-Everything is written under `<temp bucket>/nf-combine/densify/<name>/`. Because it's named for the VDS, a retry,
-or a later run on the same VDS, reuses whatever is complete. Each step is skipped if its output is complete. The
-MT counts as complete once it has `_SUCCESS`, and an export once it has `shard-manifest.txt`, which is written last.
-An export directory without a manifest is a partial write, and is removed before exporting again. If the MT and all
-three manifests already exist, the submitter skips the cluster.
+Everything is written under `<temp bucket>/<sequencing_type>/nf-combine/densify/<name>/`. Because it's named for the
+VDS, a retry, or a later run on the same VDS, reuses whatever is complete. Each step is skipped if its output is
+complete. The MT counts as complete once it has `_SUCCESS`, and an export once it has `shard-manifest.txt`, which is
+written last. An export directory without a manifest is a partial write, and is removed before exporting again. If the
+MT and all three manifests already exist, the submitter skips the cluster.
 
 The dense MT isn't registered or published. Nothing downstream reads it: it's kept only to resume from, and the
 temp bucket's lifecycle rules remove it. The VCF exports are the product. The task copies each export's manifest
-into its work directory, so the VQSR steps can split their work across the shards.
+into its work directory, so the VQSR steps can split their work across the shards and fragments.
 
 Sites-only shards and whole fragments come from the same partitions. The nth whole fragment holds the same records
-as the nth sites-only shard. Hail gives each export's shards different names, so later steps pair them by position.
+as the nth sites-only shard. Hail gives each export's files different names, so later steps pair them by position.
 
 ### 6. VQSR and dataset VCFs
 
-With `vqsr` on, the `VQSR` subworkflow filters every densified VDS's sites-only exports, copies the results onto
-the whole fragments, and joins them into the VQSR VCF: every sample, in the temp bucket, named for the VDS. It's the
-resume point: a run that finds it skips densifying and VQSR. `SUBSET_DATASET_VCF` then cuts one VCF per
-dataset in the sheet from it, to `<dataset bucket>/joint_vcf/<sequencing_type>/<name>.vcf.bgz`, indexed, skipping any
-that already exist.
-Each VCF it makes is registered in the dataset's own Metamist project as a `dataset_vcf` analysis, linked to the
-dataset's SGs (`REGISTER_DATASET_VCF`), unless `register` is off.
-For the datasets in `seqr_vcf`, `REHEADER_VCF` writes a copy beside it, `<name>_seqr.vcf.bgz`, with each sample
-renamed from its SG ID to its participant ID, and indexed.
+With `vqsr` on, the `VQSR` subworkflow filters every densified VDS's sites-only exports, and copies the results onto
+the whole fragments. Each annotated fragment, a VCF with its header, is uploaded to
+`<temp bucket>/<sequencing_type>/nf-combine/vqsr/<name>/annotated/` by the task that makes it
+(`ANNOTATE_FRAGMENTS`), and once every chunk is, `WRITE_VQSR_CHECKPOINT` writes the manifest listing them in genomic
+order. They're the VQSR checkpoint: the resume point, so a run that finds it skips densifying and VQSR. No VCF of
+every sample is made ([ADR 0001](adr/0001-dataset-vcfs-composed-from-fragments.md)).
+
+The dataset VCFs are made from the checkpoint, for only the datasets missing a dataset or seqr VCF:
+
+- `SPLIT_DATASET_FRAGMENTS` runs one task per chunk of `split_fragments_per_job` annotated fragments. Each annotated
+  fragment is copied to the task's disk in turn, and split by one
+  `bcftools +split -G <groups> -i 'GT~"[1-9]"' -Oz -W=tbi` pass into a dataset fragment per dataset, indexed. Each
+  dataset fragment with records has its header and EOF block cut off, and is streamed by gcloud to
+  `<dataset temp bucket>/<sequencing_type>/nf-combine/dataset_vcf/<name>/fragments/`, with its index beside it. The
+  task's disk is the chunk's largest annotated fragment × 4, plus 20 GB. `scratch` isn't set: Google Batch defaults
+  it to true.
+- `COMPOSE_DATASET_VCF`, per dataset, merges the dataset fragments' indexes (`bin/merge_tbi.py`), composes their
+  bodies into one, in `<dataset temp bucket>/<sequencing_type>/nf-combine/dataset_vcf/<name>/`, then composes the
+  header, the body and an EOF block into the dataset VCF, copied to
+  `<dataset bucket>/<sequencing_type>/joint_vcf/<name>.vcf.bgz`, index first. For the datasets in `seqr_vcf` it
+  composes `<name>_seqr.vcf.bgz` the same way, under a header with each SG renamed to its participant, with its own
+  merged index, copied last. Nothing in the temp buckets is cleaned up: the lifecycle rules handle it.
+- `bin/merge_tbi.py` follows htsjdk's `BinningIndex.merge`, shifting each fragment's virtual offsets by where its
+  records land, but maps contigs by name, as an htslib index lists only the contigs its fragment holds. It relies on
+  htslib flushing its BGZF stream after the header, so each fragment's first record starts a new block, and stops if a
+  fragment's doesn't. Its index finds the same records as `tabix`'s, but isn't byte-identical to it.
+
+Each dataset VCF this run makes is registered in the dataset's own Metamist project as a `dataset_vcf` analysis,
+linked to the dataset's SGs (`REGISTER_DATASET_VCF`), unless `register` is off.
+If a dataset VCF exists but its seqr VCF doesn't, the seqr VCF is composed from the VQSR checkpoint. If that has
+expired, or `vqsr` is off, `REHEADER_VCF` makes it from the dataset VCF instead.
 See [PROCESS.md](PROCESS.md) for the steps and the reasons behind them.
 
 ### 7. Run records
 
-`combiner_samplesheets/<ar-guid>/` holds:
+`<sequencing_type>/combiner_samplesheets/<ar-guid>/` holds:
 
 - `samplesheet.tsv`: as in `nf-align`
 - `output.json`: the VDS, the base VDS, and the cluster and job (or `null` if no cluster was needed)
@@ -222,7 +253,11 @@ See [PROCESS.md](PROCESS.md) for the steps and the reasons behind them.
 - `test/test_build_samplesheet.py`: pytest for `bin/build_samplesheet.py`, with the query validated against
   the schema bundled with the metamist client.
 - `test/test_nextflow_stub.py`: `nextflow run -stub -profile test` checks of the wiring and the pre-flight
-  checks. `BUILD_SAMPLESHEET`'s stub copies its outputs from `task.ext.fixtures`, set from config. One real run swaps fakes in on `PATH` to check the submitter and registration commands as rendered.
+  checks. `BUILD_SAMPLESHEET`'s stub copies its outputs from `task.ext.fixtures`, set from config. Real runs swap
+  fakes in on `PATH` to check the submitter, registration and reheader commands as rendered. One real run splits and
+  composes dataset and seqr VCFs from a small VQSR checkpoint with real bcftools, `merge_tbi.py` and
+  `write_compose_script.py`, with gcloud faked on local paths, and checks each VCF's records and merged index.
+- `test/test_merge_tbi.py`: a merged index finds the same records in a composed VCF as `tabix`'s own index does.
   The tests check that the VDS path follows the sheet's name; `vds_name` itself is unit tested, including
   against `cohort_demo`'s hash.
 

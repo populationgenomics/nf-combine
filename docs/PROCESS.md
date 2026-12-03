@@ -3,7 +3,7 @@
 A run takes a set of Metamist cohorts and produces two things: one combined Hail VDS, and one VQSR-filtered VCF for
 each dataset that has samples in those cohorts. Each step checks whether its output
 already exists and skips the work if it does. A failed or repeated run therefore picks up where the last one stopped.
-Output locations are generated based on the combined hash of all sequencing groups, so workflow resumption is reliable. 
+Output locations are generated based on the combined hash of all sequencing groups, so workflow resumption is reliable.
 
 Parameters and design decisions are in [DESIGN.md](DESIGN.md), and terms are defined in [GLOSSARY.md](../GLOSSARY.md).
 
@@ -39,7 +39,7 @@ how a later run knows the work is already done.
 
 ## 3. Plan the combine (`planCombine`)
 
-This step works out the output path (`<dataset bucket>/vds/<seq type>/<name>.vds`) and which base VDS to build on.
+This step works out the output path (`<dataset bucket>/<seq type>/vds/<name>.vds`) and which base VDS to build on.
 With `--force` there is no base, a supplied `--base_vds` is used next, and the discovered one otherwise.
 
 - If the VDS is already complete, the combine is skipped and the run goes straight to densifying.
@@ -47,9 +47,10 @@ With `--force` there is no base, a supplied `--base_vds` is used next, and the d
   This isn't checked with `--register false`.
 - Otherwise, the run goes on to combine.
 
-It also checks whether the VDS's VQSR VCF (step 6) and every dataset's VCF of the VDS (step 7) already exist. If
-the dataset VCFs all do, the VDS isn't densified, and nothing after the combine runs for it except the seqr VCFs
-(step 8). If the VQSR VCF does, the VDS isn't densified either, and the missing dataset VCFs are cut from it.
+It also checks whether the VDS's VQSR checkpoint (step 6) and every dataset's VCF of the VDS (step 7) already exist.
+If the checkpoint does, the VDS isn't densified, and the missing dataset and seqr VCFs are split from it. If the
+dataset VCFs all do, the VDS isn't densified either, and nothing after the combine runs for it except any missing seqr
+VCFs (step 8).
 
 **Why it checks the `_SUCCESS` marker rather than the folder:** a half-written VDS still has its folder. Hail writes
 the marker last, so the marker means the VDS is complete.
@@ -82,11 +83,11 @@ Metamist.
 
 ## 5. Densify (`DENSIFY`, on a second temporary cluster)
 
-Every VDS is densified, whether this run made it or it already existed, unless its VQSR VCF, or every dataset's VCF
-of it, already exists.
+Every VDS is densified, whether this run made it or it already existed, unless its VQSR checkpoint, or every
+dataset's VCF of it, already exists.
 
-*Why the check is here, not at VQSR:* densifying and VQSR exist only to make the VQSR VCF, and it exists only to make
-the dataset VCFs. Once either exists there's nothing left for densifying or VQSR to do. Checking here also avoids
+*Why the check is here, not at VQSR:* densifying and VQSR exist only to make the VQSR checkpoint, and it exists only to
+make the dataset VCFs. Once either exists there's nothing left for densifying or VQSR to do. Checking here also avoids
 starting a cluster to re-densify a VDS whose densified outputs have been removed from the temp bucket.
 
 **What is a VDS?** A compact format that stores reference blocks and variant calls separately. Most tools can't read
@@ -102,9 +103,10 @@ This step (`bin/densify.py`):
 5. Exports three sets of VCF files:
    - sites-only shards, each a complete VCF with its own header, which can be processed independently
    - sites-only shards with a single separate header, designed to be joined into one file
-   - "whole" shards that include every sample's genotypes, each with its own header
+   - whole fragments, which include every sample's genotypes, each with its own header. The nth whole fragment holds
+     the same sites as the nth sites-only shard.
 
-Each export writes a list of its shards (a manifest) last. Later steps use the manifests to decide how to split up
+Each export writes a list of its shards or fragments (a manifest) last. Later steps use the manifests to decide how to split up
 their work.
 
 **Why it's built this way:**
@@ -122,21 +124,26 @@ their work.
 
 This step runs on every densified VDS when `--vqsr` is set. VQSR is GATK's
 machine-learning filter. It learns what real variants look like from trusted reference sets, then scores and filters
-every site. Its result is the **VQSR VCF**: one genome-wide VCF of every sample in the run, with VQSR's filters and
-annotations, at `<temp bucket>/nf-combine/vqsr/<name>.vcf.bgz` (`<output_root>/tmp/nf-combine/...` for local
-runs).
+every site. Its result is the **VQSR checkpoint**: the annotated fragments, which hold every sample's genotypes with
+VQSR's filters and annotations, each a complete VCF with its own header, in
+`<temp bucket>/<seq type>/nf-combine/vqsr/<name>/annotated/` (`<output_root>/<dataset>-tmp/<seq type>/nf-combine/...`
+for local runs), and a manifest listing them in genomic order, `manifest.txt`, beside them.
 
 *Why it's kept, and why in the temp bucket:* it's the point a run resumes from. A later run that finds it skips
-densifying and VQSR, and only cuts the missing dataset VCFs from it. It's large, so it's left to the temp bucket's
-lifecycle rules. Once they remove it, a missing dataset VCF means densifying again.
+densifying and VQSR, and only splits the missing dataset and seqr VCFs from it. It's large, so it's left to the temp
+bucket's lifecycle rules. Once they remove it, a missing dataset VCF means densifying again.
+
+*Why there's no whole-cohort VCF:* every dataset VCF used to be cut from one VCF of every sample. For our largest
+load (about 7,000 genomes across 25 datasets) that meant 25 passes over a multi-TB file, one after another, each on a
+VM with twice that file's size in disk. See [ADR 0001](adr/0001-dataset-vcfs-composed-from-fragments.md).
 
 1. **Join the sites-only shards (`COMPOSE_SITES_ONLY`).** The separate-header shards are joined into one genome-wide
    file using Google Cloud Storage's compose operation, so nothing is downloaded.
    *Why:* the models have to be trained on the whole callset. Compose joins at most 32 files at a time, so it runs in
    rounds. This works because each shard is already a complete compressed block.
 2. **Train the models.** One model is trained for indels and one for SNPs, each on the joined file.
-3. **Score SNPs in chunks (`TRAIN_VQSR_SNP_TRANCHES`).** The header-per-shard files are grouped into chunks of
-   `vqsr_fragments_per_job`, and each chunk is scored against the SNP model.
+3. **Score SNPs in chunks (`TRAIN_VQSR_SNP_TRANCHES`).** The header-per-shard sites-only shards are grouped into
+   chunks of `vqsr_shards_per_job`, and each chunk is scored against the SNP model.
    *Why chunks:* with one task per shard, starting the container and copying the reference files cost almost all of
    the time. Chunking spreads that cost over many shards.
 4. **Gather the SNP results (`GATHER_VQSR_SNP_TRANCHES`).** Every chunk's scoring thresholds are merged into one
@@ -145,59 +152,84 @@ lifecycle rules. Once they remove it, a missing dataset VCF means densifying aga
    shard.
    *Why per shard works:* the indel model covers the whole genome, and GATK looks up results by genomic position.
    Applying it to one shard at a time gives the same result as applying it to the whole file.
-6. **Copy the results onto the genotypes (`ANNOTATE_FRAGMENTS`).** Each whole shard receives the FILTER values and
-   VQSR annotations from the matching sites-only shard.
+6. **Copy the results onto the genotypes (`ANNOTATE_FRAGMENTS`).** Each whole fragment receives the FILTER values
+   and VQSR annotations from the matching sites-only shard, becoming an annotated fragment, which is uploaded to the
+   checkpoint's folder.
    *Why it's more involved than it sounds:*
-   - The whole shards are grouped into chunks of their own size (`annotate_fragments_per_job`). Each shard's filtered
-     file is regrouped to match.
-   - Shards are paired by their position in the export, not by name, because the names don't match (Hail incorporates a hash value into each fragment name). The shard counts
-     must be equal, and each pair's record counts are compared before annotating.
-   - Each whole shard is annotated from its own small filtered file rather than one joined across shards. Without a
-     region, bcftools would read a joined file from the start of the chromosome every time.
-   - Each annotated shard is written without its header, ready to join. The header is written once, as its own small
-     file. An empty shard is an empty file.
-7. **Join the VQSR VCF (`COMPOSE_FRAGMENTS`).** The header, the annotated shards in genomic order and an end-of-file
-   marker are joined in cloud storage, so nothing is downloaded. The result is then copied to the VQSR VCF's path.
-   *Why the end-of-file markers are removed:* bcftools ends every compressed file with an end-of-file marker. GATK and
-   htsjdk stop reading when they reach one, even in the middle of a file. The marker is removed from every piece, then
-   added once at the very end.
+   - The whole fragments are grouped into chunks of their own size (`annotate_fragments_per_job`). Each sites-only
+     shard's filtered file is regrouped to match.
+   - Whole fragments and sites-only shards are paired by their position in the export, not by name, because the
+     names don't match (Hail incorporates a hash value into each file name). Their counts must be equal, and each
+     pair's record counts are compared before annotating.
+   - Each whole fragment is annotated from its own sites-only shard's small filtered file rather than one joined
+     across shards. Without a region, bcftools would read a joined file from the start of the chromosome every time.
+   - Each annotated fragment keeps its header, so each can be read on its own. An empty partition's annotated
+     fragment is its header alone.
+   - Each is uploaded, then deleted, before the next is made, so the task's disk holds one at a time.
+7. **Write the manifest (`WRITE_VQSR_CHECKPOINT`).** Once every chunk's annotated fragments are uploaded, the manifest
+   listing them is written. There is a potential issue here, where towards the end of the lifecycle policy data files
+   will start expiring before the manifest, but this should be a brief period of partial-deletion, and the intention is
+   that any resumption of the partial workflow would occur soon after the data is written, so this risk is accepted.
 
-## 7. One VCF per dataset (`SUBSET_DATASET_VCF`)
+## 7. One VCF per dataset (`SPLIT_DATASET_FRAGMENTS`, `COMPOSE_DATASET_VCF`)
 
 A plan is made for each dataset in the sample sheet. It covers that dataset's SGs and the output path
-`<dataset bucket>/joint_vcf/<seq type>/<name>.vcf.bgz`. Datasets whose VCF already exists are skipped. Each missing
-one is cut from the VQSR VCF, whether this run made it or an earlier one did. Without `--vqsr`, no dataset VCFs are
-made.
+`<dataset bucket>/<seq type>/joint_vcf/<name>.vcf.bgz`. Datasets whose VCF (and seqr VCF, if they get one) already
+exist are skipped. The rest are split from the VQSR checkpoint, whether this run made it or an earlier one did.
+Without `--vqsr`, no dataset VCFs are split, even from an existing VQSR checkpoint. The only VCF made is a missing
+seqr VCF beside an existing dataset VCF, by `REHEADER_VCF` (step 8).
 
-1. **Cut down the VQSR VCF (`SUBSET_DATASET_VCF`).** The task copies the VQSR VCF to a scratch directory on its own
-   disk, keeps only the dataset's samples and the sites where at least one of them has a non-reference allele, checks
-   the samples are exactly the dataset's, indexes the result, and uploads the index and then the VCF. The scratch
-   directory is deleted when the task ends, whether it succeeds or not.
-   *Why the counts aren't recalculated:* AC and AN are left as computed across the whole callset (bcftools'
-   `--no-update` option). Because each row holds a single alternate allele, a row is simply kept or dropped, and no
-   allele trimming is needed.
-   *Why the VCF goes last:* each upload appears in one step, so if the VCF exists, its index does too. A dataset VCF
-   from before they were indexed still counts as done.
-2. **Register the dataset's VCF (`REGISTER_DATASET_VCF`).** If registration is on, the VCF is recorded in the
+1. **Split the annotated fragments (`SPLIT_DATASET_FRAGMENTS`).** The checkpoint's annotated fragments are grouped
+   into chunks of `split_fragments_per_job`. For each chunk, one task copies each annotated fragment in turn to a
+   scratch folder on its own disk, and splits it with one `bcftools +split` pass into a dataset fragment for each
+   dataset being made. Each dataset fragment keeps only the dataset's SGs, and the sites where at least one of them has
+   a non-reference allele, and is indexed as it's written. Its header and end-of-file marker are cut off, and the rest
+   is streamed into the dataset's temp bucket
+   (`gs://cpg-<dataset>-<main|test>-tmp/<seq type>/nf-combine/dataset_vcf/<name>/`), with its index beside it.
+   Dataset fragments with no records aren't uploaded.
+   *Why one task per chunk, not per dataset:* each annotated fragment is read once, for every dataset at once, rather
+   than once per dataset.
+   *Why `GT~"[1-9]"`:* it keeps a site if any of the dataset's genotypes has an alternate allele, as
+   `bcftools view --min-ac 1` does. The obvious-looking `GT="alt"` doesn't: it drops sites whose only alt-carrying
+   genotypes are half-missing, such as `./1`.
+   *Why the counts aren't recalculated:* AC, AN and the rest are left as computed across the whole callset. Because
+   each row holds a single alternate allele, a row is simply kept or dropped, and no allele trimming is needed.
+   *Disk:* the task holds one annotated fragment at a time, with its dataset fragments, so its disk is the largest
+   annotated fragment in its chunk, 4 times over, plus 20 GB.
+2. **Join each dataset's VCF (`COMPOSE_DATASET_VCF`).** For each dataset, in its temp bucket, the dataset fragments
+   are joined in genomic order by cloud storage's compose operation, then the dataset VCF is composed from its header,
+   that body and an end-of-file marker, and copied to the dataset's bucket. A seqr VCF (step 8) is composed the same
+   way, under a header with the samples renamed. No VCF is downloaded.
+   *Why the index is merged, not built:* building an index means reading the whole VCF, which can be hundreds of GB.
+   Instead, `bin/merge_tbi.py` merges the dataset fragments' own indexes, shifting each one's positions by where its
+   records land in the joined VCF. The result finds the same records as one built by `tabix`, though it isn't
+   byte-for-byte the same file. It relies on bcftools starting each fragment's first record in a new compressed block,
+   right after its header. The tool checks this, and stops if it doesn't hold.
+   *Why the VCF goes last:* the index is copied first, and each copy appears in one step, so if the VCF exists, its
+   index does too. A dataset VCF from before they were indexed still counts as done.
+   *Why no cleanup:* the dataset fragments and the composed files in the temp bucket are left to its lifecycle rules.
+3. **Register the dataset's VCF (`REGISTER_DATASET_VCF`).** If registration is on, the VCF is recorded in the
    dataset's own Metamist project as a `dataset_vcf` analysis, linked to every SG in it, with the sequencing type and
    ar-guid as metadata. A failed registration is retried once.
    *Why only VCFs this run made:* a VCF that already exists was registered by the run that made it, so registering it
    again would duplicate the record.
 
-## 8. seqr VCFs (`REHEADER_VCF`)
+## 8. seqr VCFs
 
 Only for the datasets listed in `seqr_vcf`. Each one's VCF is written a second time, beside the first, as
-`<dataset bucket>/joint_vcf/<seq type>/<name>_seqr.vcf.bgz`. It has the same rows, but each sample is named by its
-participant's primary external ID (the sample sheet's `participant` column) rather than its SG ID. It's built from
-the dataset's VCF whether this run made it or an earlier one did. Datasets whose seqr VCF index already exists are
-skipped.
+`<dataset bucket>/<seq type>/joint_vcf/<name>_seqr.vcf.bgz`. It has the same rows, but each sample is named by its
+participant's primary external ID (the sample sheet's `participant` column) rather than its SG ID. Datasets whose
+seqr VCF index already exists are skipped.
 
-The task copies the dataset's VCF to a scratch directory on its own disk, renames the samples with
-`bcftools reheader`, checks that every sample was renamed, indexes the result, and uploads the VCF and then its index.
-The scratch directory is deleted when the task ends, whether it succeeds or not.
+It's normally made alongside the dataset VCF, from the same dataset fragments (step 7), under a header with the
+samples renamed, with its own merged index. That's also how it's made when the dataset VCF already exists, so long as
+the VQSR checkpoint does and `--vqsr` is on. Otherwise `REHEADER_VCF` makes it from the dataset VCF instead: the task
+copies the dataset's VCF to a scratch folder on its own disk, renames the samples with `bcftools reheader`, checks that
+every sample was renamed, indexes the result, and uploads the VCF and then its index. The scratch folder is deleted
+when the task ends, whether it succeeds or not.
 
 *Why scratch, not the work directory:* anything in the work directory is kept, so a copy of every dataset VCF would
-pile up there. *Why the index goes last:* if it exists, the VCF upload before it finished.
+pile up there. *Why the index goes last:* if it exists, the VCF before it is complete.
 
 *Why it's checked before combining:* a seqr VCF needs every SG in the dataset to have a participant ID, and no two
 SGs to share one, or two samples would have the same name. The run checks this as soon as the sample sheet is built,
@@ -207,7 +239,7 @@ before any cluster starts. A dataset listed in `seqr_vcf` with no SGs in the she
 
 ## Run records
 
-Each run writes `combiner_samplesheets/<ar-guid>/` in the dataset bucket. It holds:
+Each run writes `<seq type>/combiner_samplesheets/<ar-guid>/` in the dataset bucket. It holds:
 
 - the sample sheet
 - the cluster and job details
