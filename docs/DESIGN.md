@@ -217,10 +217,12 @@ The dataset VCFs are made from the checkpoint, for only the datasets missing a d
 - `SPLIT_DATASET_FRAGMENTS` runs one task per chunk of `split_fragments_per_job` annotated fragments. Each annotated
   fragment is copied to the task's disk in turn, and split by one
   `bcftools +split -G <groups> -i 'GT~"[1-9]"' -Oz -W=tbi` pass into a dataset fragment per dataset, indexed. Each
-  dataset fragment with records has its header and EOF block cut off, and is streamed by gcloud to
-  `<dataset temp bucket>/<sequencing_type>/nf-combine/dataset_vcf/<name>/fragments/`, with its index beside it. The
-  task's disk is the chunk's largest annotated fragment × 4, plus 20 GB. `scratch` isn't set: Google Batch defaults
-  it to true.
+  dataset fragment with records has its header and EOF block cut off, and is staged on the task's disk with its
+  index. Once the chunk is split, each dataset's staged fragments go up in one `gcloud storage cp` to
+  `<dataset temp bucket>/<sequencing_type>/nf-combine/dataset_vcf/<name>/fragments/`: one call per dataset per task,
+  not two per dataset per annotated fragment, as gcloud's start-up alone costs ~0.5–3 s a call. The task's disk is
+  the chunk's largest annotated fragment × 4, plus the chunk's annotated fragments × 2 for the staged dataset
+  fragments, plus 20 GB. `scratch` isn't set: Google Batch defaults it to true.
 - `COMPOSE_DATASET_VCF`, per dataset, merges the dataset fragments' indexes (`bin/merge_tbi.py`), composes their
   bodies into one, in `<dataset temp bucket>/<sequencing_type>/nf-combine/dataset_vcf/<name>/`, then composes the
   header, the body and an EOF block into the dataset VCF, copied to

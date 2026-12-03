@@ -608,6 +608,10 @@ def test_real_split_and_compose(run, sheet, tmp_path):
         workdir = next(t for t in tasks if t['name'] == task)['hash']
         workdir = next((tmp_path / 'work').glob(f'{workdir}*'))
         assert not list(workdir.glob('*.vcf.gz*')) + list(workdir.glob('*.vcf.bgz*'))
+        # at most one upload per dataset (none for a dataset with no records in the chunk), not one per fragment
+        uploads = [line for line in (workdir / 'calls.log').read_text().splitlines() if '/fragments/' in line]
+        assert len(uploads) <= 2, uploads
+        assert len({line.split()[-1] for line in uploads}) == len(uploads)
 
 
 def test_seqr_vcf_is_made_from_an_existing_dataset_vcf(run, tmp_path):

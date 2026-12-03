@@ -184,9 +184,14 @@ seqr VCF beside an existing dataset VCF, by `REHEADER_VCF` (step 8).
    scratch folder on its own disk, and splits it with one `bcftools +split` pass into a dataset fragment for each
    dataset being made. Each dataset fragment keeps only the dataset's SGs, and the sites where at least one of them has
    a non-reference allele, and is indexed as it's written. Its header and end-of-file marker are cut off, and the rest
-   is streamed into the dataset's temp bucket
-   (`gs://cpg-<dataset>-<main|test>-tmp/<seq type>/nf-combine/dataset_vcf/<name>/`), with its index beside it.
-   Dataset fragments with no records aren't uploaded.
+   is kept on the task's disk with its index. Once every annotated fragment in the chunk is split, each dataset's
+   fragments are uploaded together into its temp bucket
+   (`gs://cpg-<dataset>-<main|test>-tmp/<seq type>/nf-combine/dataset_vcf/<name>/`). Dataset fragments with no
+   records aren't uploaded.
+   *Why upload once per dataset, at the end:* each gcloud call takes most of a second just to start. Uploading each
+   dataset fragment and its index as it was made took two calls per dataset per annotated fragment, 1,800 for a
+   chunk of 30 split into 30 datasets, one after another; now it's one per dataset, and gcloud copies its files in
+   parallel.
    *Why one task per chunk, not per dataset:* each annotated fragment is read once, for every dataset at once, rather
    than once per dataset.
    *Why `GT~"[1-9]"`:* it keeps a site if any of the dataset's genotypes has an alternate allele, as
@@ -194,8 +199,9 @@ seqr VCF beside an existing dataset VCF, by `REHEADER_VCF` (step 8).
    genotypes are half-missing, such as `./1`.
    *Why the counts aren't recalculated:* AC, AN and the rest are left as computed across the whole callset. Because
    each row holds a single alternate allele, a row is simply kept or dropped, and no allele trimming is needed.
-   *Disk:* the task holds one annotated fragment at a time, with its dataset fragments, so its disk is the largest
-   annotated fragment in its chunk, 4 times over, plus 20 GB.
+   *Disk:* the task splits one annotated fragment at a time, so it needs the largest annotated fragment in its chunk,
+   4 times over, for that; and it keeps the whole chunk's dataset fragments until they're uploaded, allowed for as
+   twice the chunk's annotated fragments, as each dataset repeats the INFO of every site it keeps. Plus 20 GB.
 2. **Join each dataset's VCF (`COMPOSE_DATASET_VCF`).** For each dataset, in its temp bucket, the dataset fragments
    are joined in genomic order by cloud storage's compose operation, then the dataset VCF is composed from its header,
    that body and an end-of-file marker, and copied to the dataset's bucket. A seqr VCF (step 8) is composed the same

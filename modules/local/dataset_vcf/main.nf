@@ -20,15 +20,18 @@ def participantLists(plan) {
  *
  * The annotated fragments are copied, one at a time, into a scratch directory on the task's disk (not the work
  * directory, which would keep them), and split there. +split writes each dataset's SGs in the groups file's order, so
- * in plan.sgs' order, and keeps only the rows where one of them has an alt allele: `GT~"[1-9]"` matches
+ * in plan.sgs' order, and keeps only the rows where one of them has an alt allele: `GT~"1"` on split data matches
  * `view --min-ac 1`, where `GT="alt"` would drop rows whose only alt-carrying genotypes are half-missing (`./1`).
  * Every INFO field, AC and AN included, is left as computed across the whole callset, and each row holds a single
  * alt (densify.py splits them), so a row is kept or dropped whole. Each dataset fragment is indexed as it's written.
  *
- * Each dataset fragment that holds any records is uploaded to its dataset's fragment_dir as its records alone: its
- * header and EOF block are cut off, so it composes straight after the dataset VCF's header (COMPOSE_DATASET_VCF). It's
- * named for its annotated fragment, and its index is uploaded beside it. fragments.tsv lists every dataset fragment,
- * empty or not: dataset, position, name, header size and data size, in bytes. Each dataset's header is kept, as
+ * Each dataset fragment that holds any records is kept as its records alone: its header and EOF block are cut off, so
+ * it composes straight after the dataset VCF's header (COMPOSE_DATASET_VCF). It's named for its annotated fragment, and
+ * staged with its index in a scratch directory for its dataset. Once the whole chunk is split, each dataset's staged
+ * fragments are uploaded to its fragment_dir by one gcloud call, which copies them in parallel: one call per dataset,
+ * not two per dataset per annotated fragment, as gcloud's start-up alone takes most of a second. fragments.tsv lists
+ * every dataset fragment, empty or not: dataset, position, name, header size and data size, in bytes. Each dataset's
+ * header is kept, as
  * <dataset>.header.vcf, to head its dataset and seqr VCFs. A dataset fragment's header is the one bcftools rewrites
  * from it, as the size the merged index needs is that of its compressed header blocks (bin/merge_tbi.py checks it).
  */
@@ -36,8 +39,12 @@ process SPLIT_DATASET_FRAGMENTS {
     tag "${key} chunk ${chunk}"
     container params.cpg_container
     // one annotated fragment at a time, so the largest one in the chunk, 4 times over for it, its dataset fragments
-    // and their headroom, and 20 GB to spare
-    disk { 1.GB * ((4 * fragments.collect { fragment -> file(fragment[1]).size() }.max()).intdiv(1000000000) + 21) }
+    // and their headroom; the whole chunk's staged dataset fragments, twice its annotated fragments, as each dataset
+    // repeats the INFO of every row it keeps; and 20 GB to spare
+    disk {
+        def sizes = fragments.collect { fragment -> file(fragment[1]).size() }
+        1.GB * ((4 * sizes.max() + 2 * sizes.sum()).intdiv(1000000000) + 21)
+    }
 
     input:
     tuple val(key), val(chunk), val(fragments), val(datasets)
@@ -62,11 +69,15 @@ process SPLIT_DATASET_FRAGMENTS {
     datasets=(${datasets.collect { dataset -> dataset.dataset }.join(' ')})
     dirs=(${datasets.collect { dataset -> dataset.fragment_dir }.join(' ')})
 
+    for dataset in \${datasets[@]}; do
+        mkdir -p \$scratch/stage/\$dataset
+    done
+
     : > fragments.tsv
     for i in \${!uris[@]}; do
         name=\$(basename \${uris[i]} .annotated.vcf.bgz).vcf.bgz
         gcloud storage cp \${uris[i]} \$scratch/annotated.vcf.bgz
-        bcftools +split -G groups.txt -i 'GT~"[1-9]"' -Oz -W=tbi -o \$scratch/split \$scratch/annotated.vcf.bgz
+        bcftools +split -G groups.txt -i 'GT~"1"' -Oz -W=tbi -o \$scratch/split \$scratch/annotated.vcf.bgz
         rm \$scratch/annotated.vcf.bgz
 
         for j in \${!datasets[@]}; do
@@ -81,12 +92,21 @@ process SPLIT_DATASET_FRAGMENTS {
             strip_eof \$vcf
             data_size=\$(( \$(wc -c < \$vcf) - header_size ))
             if (( data_size > 0 )); then
-                tail -c +\$(( header_size + 1 )) \$vcf | gcloud storage cp - \${dirs[j]}/\$name
-                gcloud storage cp \$vcf.tbi \${dirs[j]}/\$name.tbi
+                tail -c +\$(( header_size + 1 )) \$vcf > \$scratch/stage/\$dataset/\$name
+                mv \$vcf.tbi \$scratch/stage/\$dataset/\$name.tbi
             fi
+            rm -f \$vcf \$vcf.tbi
             printf '%s\\t%s\\t%s\\t%s\\t%s\\n' \$dataset \${positions[i]} \$name \$header_size \$data_size >> fragments.tsv
         done
         rm -r \$scratch/split
+    done
+
+    # each dataset's staged fragments and indexes, in one call per dataset; none, if no fragment held any records
+    for j in \${!datasets[@]}; do
+        staged=\$scratch/stage/\${datasets[j]}
+        if [[ -n \$(ls -A \$staged) ]]; then
+            gcloud storage cp \$staged/* \${dirs[j]}/
+        fi
     done
     """
 
