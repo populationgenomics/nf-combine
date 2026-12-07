@@ -107,7 +107,7 @@ A whole fragment carrying VQSR's filters and annotations for its sites.
 
 **VQSR checkpoint**:
 The record that every annotated fragment of a VDS exists, listing them in genomic order. A VDS with one needn't be
-densified or filtered again: any of its missing dataset or seqr VCFs are cut from its
+densified or filtered again: any of its missing dataset VCFs are cut from its
 annotated fragments.
 
 ### Dataset outputs
@@ -123,4 +123,5 @@ annotations (AC, AN, AF and VQSR's) are those computed across the whole callset,
 Registered in the dataset's own Metamist project.
 
 **Seqr VCF**:
-A dataset VCF with each SG's sample named by its participant instead, for datasets loaded into seqr.
+A dataset VCF with each SG's sample named by its participant instead, for datasets loaded into seqr. Made from the
+finished dataset VCF, by renaming the samples in its header.

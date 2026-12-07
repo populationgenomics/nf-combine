@@ -318,7 +318,8 @@ def planVqsr(densify_plan) {
  * written; both are named for the VDS, and left to the bucket's lifecycle rules.
  *
  * A seqr_vcf dataset's plan also has seqr_output, beside the VCF: the same VCF, with each SG's sample renamed to
- * its participant ID (checkSeqrParticipants()). Its index is written last, so if that exists, the VCF is done.
+ * its participant ID (checkSeqrParticipants()), made from the dataset VCF (REHEADER_VCF). Its index is written last,
+ * so if that exists, the VCF is done.
  *
  * make_vcf and make_seqr are what's missing, and so what's to be made: the dataset VCF, and the seqr VCF (never, for
  * a dataset without one). Everything downstream reads them, rather than working it out from done and seqr_done.
@@ -360,20 +361,20 @@ def planDatasetVcfs(sheet) {
 
 /*
  * What's to be made of a dataset's plan (planDatasetVcfs()), as its route: 'done' if its VCF, and its seqr VCF if it
- * gets one, exist; else 'split' if a VQSR checkpoint will be there to split them from (planCombine(): never without
- * --vqsr); else, if its VCF exists, 'reheader', as the seqr VCF can be made from it (REHEADER_VCF); else 'none':
- * without --vqsr, there's nothing to make the dataset VCF from.
+ * gets one, exist; else, if its VCF exists, 'reheader', as only its seqr VCF is missing, and that's made from the VCF
+ * (REHEADER_VCF); else 'split' if a VQSR checkpoint will be there to split its VCF from (planCombine(): never without
+ * --vqsr), its seqr VCF then made from that; else 'none': without --vqsr, there's nothing to make the dataset VCF from.
  */
 def routeDatasetVcf(plan, from_checkpoint) {
     def route = 'none'
     if (!plan.make_vcf && !plan.make_seqr) {
         route = 'done'
     }
-    else if (from_checkpoint) {
-        route = 'split'
-    }
     else if (!plan.make_vcf) {
         route = 'reheader'
+    }
+    else if (from_checkpoint) {
+        route = 'split'
     }
     plan + [route: route]
 }
@@ -457,14 +458,13 @@ workflow {
 
     COMBINE(planned.combine, hail_lib, cluster, registration)
 
-    // a VDS is densified, whether made by this run or already there, unless its VQSR checkpoint, or every dataset's
-    // VCF of it, exists. A checkpoint is looked for first, as a seqr VCF missing beside an existing dataset VCF is
-    // made from it
+    // a VDS is densified, whether made by this run or already there, unless every dataset's VCF of it, or its VQSR
+    // checkpoint, exists. The dataset VCFs are looked for first: if they all exist, nothing is split from a checkpoint
     def vds_plans = planned.done.map { _sheet, plan -> plan }
         .mix(COMBINE.out.plan)
         .branch { plan ->
-            vqsr_checkpoint_done: plan.vqsr_checkpoint_done
             dataset_vcfs_done: plan.dataset_vcfs_done
+            vqsr_checkpoint_done: plan.vqsr_checkpoint_done
             todo: true
         }
 
@@ -526,7 +526,7 @@ workflow {
         reheader: plan.route == 'reheader'
     }
 
-    // the VQSR checkpoint's annotated fragments, in chunks, each split into every dataset missing a dataset or seqr VCF
+    // the VQSR checkpoint's annotated fragments, in chunks, each split into every dataset missing a dataset VCF
     def split_chunks = routed.split
         .groupTuple()
         .join(checkpoints)
@@ -552,7 +552,7 @@ workflow {
             [headers].flatten().collect { header -> [[vds, header.name.replaceFirst(/\.header\.vcf$/, '')], header] }
         }
 
-    // each split dataset's VCF and seqr VCF, whichever are missing
+    // each split dataset's VCF
     COMPOSE_DATASET_VCF(
         routed.split
             .map { vds, plan -> [[vds, plan.dataset], plan] }
@@ -564,11 +564,15 @@ workflow {
     // only the dataset VCFs this run made: an existing one was registered by the run that made it
     REGISTER_DATASET_VCF(
         COMPOSE_DATASET_VCF.out
-            .filter { plan -> params.register && plan.make_vcf }
+            .filter { _plan -> params.register }
             .map { plan -> [plan, plan.final_output] },
         registration,
     )
 
-    // a missing seqr VCF beside an existing dataset VCF, when there's no VQSR checkpoint to compose it from
-    REHEADER_VCF(routed.reheader.map { _vds, plan -> [plan, plan.final_output] })
+    // each missing seqr VCF, from its dataset VCF: one that already exists, or one this run has just composed
+    REHEADER_VCF(
+        routed.reheader.map { _vds, plan -> plan }
+            .mix(COMPOSE_DATASET_VCF.out.filter { plan -> plan.make_seqr })
+            .map { plan -> [plan, plan.final_output] }
+    )
 }

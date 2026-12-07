@@ -68,10 +68,10 @@ those buckets, for every dataset, as well.
                          SPLIT_DATASET_FRAGMENTS ─▶ dataset fragments, in each dataset's temp bucket
                                        │
                                        ▼
-                         COMPOSE_DATASET_VCF ─▶ one VCF per dataset (and a participant-named one per
-                                                --seqr_vcf dataset), unless it exists
-
-        an existing dataset VCF, its seqr VCF missing, and no checkpoint ─▶ REHEADER_VCF ─▶ participant-named VCF
+                         COMPOSE_DATASET_VCF ─▶ one VCF per dataset, unless it exists
+                                       │ --seqr_vcf datasets
+                                       ▼
+        or an existing dataset VCF, its seqr VCF missing ─▶ REHEADER_VCF ─▶ participant-named VCF
 ```
 
 Everything that can fail cheaply fails before any cluster starts.
@@ -212,7 +212,7 @@ the whole fragments. Each annotated fragment, a VCF with its header, is uploaded
 order. They're the VQSR checkpoint: the resume point, so a run that finds it skips densifying and VQSR. No VCF of
 every sample is made ([ADR 0001](adr/0001-dataset-vcfs-composed-from-fragments.md)).
 
-The dataset VCFs are made from the checkpoint, for only the datasets missing a dataset or seqr VCF:
+The dataset VCFs are made from the checkpoint, for only the datasets missing one:
 
 - `SPLIT_DATASET_FRAGMENTS` runs one task per chunk of `split_fragments_per_job` annotated fragments. Each annotated
   fragment is copied to the task's disk in turn, and split by one
@@ -226,9 +226,8 @@ The dataset VCFs are made from the checkpoint, for only the datasets missing a d
 - `COMPOSE_DATASET_VCF`, per dataset, merges the dataset fragments' indexes (`bin/merge_tbi.py`), composes their
   bodies into one, in `<dataset temp bucket>/<sequencing_type>/nf-combine/dataset_vcf/<name>/`, then composes the
   header, the body and an EOF block into the dataset VCF, copied to
-  `<dataset bucket>/<sequencing_type>/joint_vcf/<name>.vcf.bgz`, index first. For the datasets in `seqr_vcf` it
-  composes `<name>_seqr.vcf.bgz` the same way, under a header with each SG renamed to its participant, with its own
-  merged index, copied last. Nothing in the temp buckets is cleaned up: the lifecycle rules handle it.
+  `<dataset bucket>/<sequencing_type>/joint_vcf/<name>.vcf.bgz`, index first. Nothing in the temp buckets is cleaned
+  up: the lifecycle rules handle it.
 - `bin/merge_tbi.py` follows htsjdk's `BinningIndex.merge`, shifting each fragment's virtual offsets by where its
   records land, but maps contigs by name, as an htslib index lists only the contigs its fragment holds. It relies on
   htslib flushing its BGZF stream after the header, so each fragment's first record starts a new block, and stops if a
@@ -236,8 +235,10 @@ The dataset VCFs are made from the checkpoint, for only the datasets missing a d
 
 Each dataset VCF this run makes is registered in the dataset's own Metamist project as a `dataset_vcf` analysis,
 linked to the dataset's SGs (`REGISTER_DATASET_VCF`), unless `register` is off.
-If a dataset VCF exists but its seqr VCF doesn't, the seqr VCF is composed from the VQSR checkpoint. If that has
-expired, or `vqsr` is off, `REHEADER_VCF` makes it from the dataset VCF instead.
+For the datasets in `seqr_vcf`, `REHEADER_VCF` then makes `<name>_seqr.vcf.bgz` from the dataset VCF, whether this
+run composed it or it already existed (with or without `vqsr` or a checkpoint): it copies the VCF to the task's disk,
+renames each SG to its participant with `bcftools reheader`, indexes the result, and uploads it, index last. The
+renamed header changes every record's offset, so the dataset VCF's index can't be reused.
 See [PROCESS.md](PROCESS.md) for the steps and the reasons behind them.
 
 ### 7. Run records

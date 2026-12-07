@@ -444,8 +444,8 @@ def test_an_existing_dataset_vcf_is_not_split_again(run, tmp_path):
     assert not task_names(tasks, 'SPLIT_DATASET_FRAGMENTS')
 
 
-def test_a_missing_seqr_vcf_is_composed_from_the_checkpoint(run, tmp_path):
-    """The dataset VCF exists, so only the seqr VCF is composed: from the checkpoint, not by reheadering."""
+def test_a_missing_seqr_vcf_is_reheadered_not_split_from_the_checkpoint(run, tmp_path):
+    """The dataset VCF exists, so the seqr VCF is made from it, and the checkpoint isn't split."""
     out = tmp_path / 'results'
     touch(vds_path(out) / 'variant_data' / '_SUCCESS')
     write_checkpoint(out)
@@ -453,10 +453,24 @@ def test_a_missing_seqr_vcf_is_composed_from_the_checkpoint(run, tmp_path):
     result, out, tasks = run('--vqsr', 'true', '--seqr_vcf', PROJECT)
     assert result.returncode == 0, result.stdout + result.stderr
     assert not task_names(tasks, 'DENSIFY')
-    assert not task_names(tasks, 'REHEADER_VCF')
-    assert len(task_names(tasks, 'SPLIT_DATASET_FRAGMENTS')) == 1
+    assert not task_names(tasks, 'SPLIT_DATASET_FRAGMENTS')
+    assert not task_names(tasks, 'COMPOSE_DATASET_VCF')
+    assert len(task_names(tasks, 'REHEADER_VCF')) == 1
+    assert str(dataset_vcf(out, '_seqr')) in task_output(tmp_path, tasks, 'REHEADER_VCF')
+
+
+def test_a_seqr_vcf_is_reheadered_from_the_dataset_vcf_just_composed(run, tmp_path):
+    """Neither VCF exists: the dataset VCF alone is composed, then the seqr VCF is made from it."""
+    out = tmp_path / 'results'
+    touch(vds_path(out) / 'variant_data' / '_SUCCESS')
+    write_checkpoint(out)
+    result, out, tasks = run('--vqsr', 'true', '--seqr_vcf', PROJECT)
+    assert result.returncode == 0, result.stdout + result.stderr
     compose = task_output(tmp_path, tasks, 'COMPOSE_DATASET_VCF')
-    assert compose.strip().endswith(f', to {dataset_vcf(out, "_seqr")}')
+    assert compose.strip().endswith(f', to {dataset_vcf(out)}')
+    assert len(task_names(tasks, 'REHEADER_VCF')) == 1
+    reheader = task_output(tmp_path, tasks, 'REHEADER_VCF')
+    assert f'would reheader {dataset_vcf(out)} with participant IDs, to {dataset_vcf(out, "_seqr")}' in reheader
 
 
 def test_only_datasets_missing_a_vcf_are_split(run, sheet, tmp_path):
@@ -530,10 +544,11 @@ fi
 )
 def test_real_split_and_compose(run, sheet, tmp_path):
     """
-    A real (not stub) run whose VDS and VQSR checkpoint already exist, so it only splits and composes (nothing is
-    densified), with real bcftools, merge_tbi.py and write_compose_script.py, and gcloud faked on local paths. ds has
-    CPG1 and CPG2, and a seqr VCF; ds2 has CPG3. Each VCF must hold exactly the records `bcftools view --min-ac 1`
-    keeps for its SGs, and its merged index must find them as tabix's own index does.
+    A real (not stub) run whose VDS and VQSR checkpoint already exist, so it only splits, composes and reheaders
+    (nothing is densified), with real bcftools, merge_tbi.py and write_compose_script.py, and gcloud faked on local
+    paths. ds has CPG1 and CPG2, and a seqr VCF, reheadered from its composed dataset VCF; ds2 has CPG3. Each VCF must
+    hold exactly the records `bcftools view --min-ac 1` keeps for its SGs, and its index must find them as tabix's own
+    index does.
     """
     rows = read_tsv(sheet)
     rows[2]['dataset'] = 'ds2'
@@ -566,9 +581,9 @@ def test_real_split_and_compose(run, sheet, tmp_path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert not task_names(tasks, 'DENSIFY')
-    assert not task_names(tasks, 'REHEADER_VCF')
     assert len(task_names(tasks, 'SPLIT_DATASET_FRAGMENTS')) == 2
     assert len(task_names(tasks, 'COMPOSE_DATASET_VCF')) == 2
+    assert task_names(tasks, 'REHEADER_VCF') == ['REHEADER_VCF (' + f'{vds_name(SGS, [])}_ds)']
 
     ds2_vcf = out / 'ds2' / 'genome' / 'joint_vcf' / f'{vds_name(SGS, [])}.vcf.bgz'
     outputs = [

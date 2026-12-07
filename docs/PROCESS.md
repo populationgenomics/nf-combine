@@ -174,8 +174,8 @@ VM with twice that file's size in disk. See [ADR 0001](adr/0001-dataset-vcfs-com
 ## 7. One VCF per dataset (`SPLIT_DATASET_FRAGMENTS`, `COMPOSE_DATASET_VCF`)
 
 A plan is made for each dataset in the sample sheet. It covers that dataset's SGs and the output path
-`<dataset bucket>/<seq type>/joint_vcf/<name>.vcf.bgz`. Datasets whose VCF (and seqr VCF, if they get one) already
-exist are skipped. The rest are split from the VQSR checkpoint, whether this run made it or an earlier one did.
+`<dataset bucket>/<seq type>/joint_vcf/<name>.vcf.bgz`. Datasets whose VCF already exists are skipped. The rest are
+split from the VQSR checkpoint, whether this run made it or an earlier one did.
 Without `--vqsr`, no dataset VCFs are split, even from an existing VQSR checkpoint. The only VCF made is a missing
 seqr VCF beside an existing dataset VCF, by `REHEADER_VCF` (step 8).
 
@@ -204,8 +204,8 @@ seqr VCF beside an existing dataset VCF, by `REHEADER_VCF` (step 8).
    twice the chunk's annotated fragments, as each dataset repeats the INFO of every site it keeps. Plus 20 GB.
 2. **Join each dataset's VCF (`COMPOSE_DATASET_VCF`).** For each dataset, in its temp bucket, the dataset fragments
    are joined in genomic order by cloud storage's compose operation, then the dataset VCF is composed from its header,
-   that body and an end-of-file marker, and copied to the dataset's bucket. A seqr VCF (step 8) is composed the same
-   way, under a header with the samples renamed. No VCF is downloaded.
+   that body and an end-of-file marker, and copied to the dataset's bucket. No VCF is downloaded. A seqr VCF, if the
+   dataset gets one, is made from the finished dataset VCF afterwards (step 8).
    *Why the index is merged, not built:* building an index means reading the whole VCF, which can be hundreds of GB.
    Instead, `bin/merge_tbi.py` merges the dataset fragments' own indexes, shifting each one's positions by where its
    records land in the joined VCF. The result finds the same records as one built by `tabix`, though it isn't
@@ -227,12 +227,18 @@ Only for the datasets listed in `seqr_vcf`. Each one's VCF is written a second t
 participant's primary external ID (the sample sheet's `participant` column) rather than its SG ID. Datasets whose
 seqr VCF index already exists are skipped.
 
-It's normally made alongside the dataset VCF, from the same dataset fragments (step 7), under a header with the
-samples renamed, with its own merged index. That's also how it's made when the dataset VCF already exists, so long as
-the VQSR checkpoint does and `--vqsr` is on. Otherwise `REHEADER_VCF` makes it from the dataset VCF instead: the task
+It's always made from the finished dataset VCF, by `REHEADER_VCF`: straight after the dataset VCF is composed
+(step 7), or on its own, when the dataset VCF already exists, with or without `--vqsr` or a VQSR checkpoint. The task
 copies the dataset's VCF to a scratch folder on its own disk, renames the samples with `bcftools reheader`, checks that
 every sample was renamed, indexes the result, and uploads the VCF and then its index. The scratch folder is deleted
 when the task ends, whether it succeeds or not.
+
+*Why it isn't composed like the dataset VCF:* it used to be, from the same dataset fragments under a renamed header,
+with its own merged index. That was a second route to keep right, and a seqr VCF missing beside an existing dataset
+VCF meant splitting the whole checkpoint again just to rename samples. Reheadering is one simple route for every case.
+*Why it's indexed again:* the renamed header compresses to a different size, which moves every record, so the dataset
+VCF's index doesn't fit. Indexing reads the seqr VCF once in full, which is accepted for the few datasets that get
+one. *Disk:* the VCF twice, before and after reheadering, plus 20 GB.
 
 *Why scratch, not the work directory:* anything in the work directory is kept, so a copy of every dataset VCF would
 pile up there. *Why the index goes last:* if it exists, the VCF before it is complete.
