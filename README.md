@@ -4,12 +4,13 @@ Nextflow/Seqera workflow for combining gVCFs into VDSs, and downstream processin
 
 1. Takes a list of Metamist Cohort IDs, queries for SGs to generate a samplesheet
    * Optionally queries for a previous VDS to build on top of
-2. Creates a new VDS from the previous VDS and new samples, optionally removing SGs not in current cohorts
+2. Creates a new VDS from the previous VDS and new SGs, optionally removing SGs not in current cohorts
 3. Densifies the VDS to a MatrixTable, and exports each MT fragment as a VCF
 4. Trains VQSR on each fragment, then applies annotations back to the same fragments
 5. Runs per-fragment splitting, to extract each Dataset's contents from the joint-call
 6. Joins each single-Dataset VCF into a whole using `gcloud .. compose`
-   * for each Dataset required in Seqr, reheader the Dataset VCF with Seqr-ready identities
+   * for each Dataset required in Seqr, reheader the Dataset VCF, swapping SG IDs for Seqr individual IDs
+   * where an individual has several SGs in a Dataset, `seqr_preferred_sgs` picks the one in its Seqr VCF
 
 For overall design and iterations, see [docs/DESIGN.md](docs/DESIGN.md).
 
