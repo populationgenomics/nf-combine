@@ -8,7 +8,8 @@
  * - split_eof FILE EOF_OUT: as strip_eof, and writes the EOF block to EOF_OUT, to go last in a compose.
  * - compressed_header_size VCF: the size, in bytes, of VCF's header compressed alone, without its EOF block: where
  *   its records start, if bcftools wrote it.
- * - check_samples VCF EXPECTED MESSAGE: fails with MESSAGE unless VCF's samples are EXPECTED's lines, in order.
+ * - check_header_ids VCF EXPECTED MESSAGE: fails with MESSAGE unless VCF's header IDs (the IDs heading its genotype
+ *   columns, SG or participant IDs) are EXPECTED's lines, in order.
  */
 def shellHelpers() {
     '''
@@ -36,7 +37,7 @@ def shellHelpers() {
         echo $(( $(bcftools view --no-version -h -Oz "$1" | wc -c) - bgzf_eof_size ))
     }
 
-    check_samples() {
+    check_header_ids() {
         if ! diff <(bcftools query -l "$1") "$2"; then
             echo "$3" >&2
             exit 1

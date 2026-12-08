@@ -12,7 +12,7 @@ CPG's sample-metadata service, and the system of record for projects, cohorts, s
 
 **Dataset**:
 A Metamist project, named without any `-test` suffix. It owns the buckets that outputs are written to. An SG's
-dataset is the one its sample belongs to, whichever cohort brought it into a run.
+dataset is the one its biological sample belongs to, whichever cohort brought it into a run.
 _Avoid_: project (except when you specifically mean the Metamist project name, which may carry `-test`)
 
 **Analysis dataset**:
@@ -38,12 +38,20 @@ A named, curated set of sequencing groups in Metamist, and the unit a run is ask
 dataset, but its SGs can belong to others.
 
 **Sequencing group (SG)**:
-All of the sequencing data for one sample, of one sequencing type and technology. Its ID (e.g. `CPG123456`) is its
-sample name in the VDS and the dataset VCFs.
-_Avoid_: sample (a sample can have several SGs)
+All of the sequencing data for one biological sample, of one sequencing type and technology. Its ID (e.g.
+`CPGxxxxxx`) is its header ID in the VDS and the dataset VCFs.
+_Avoid_: sample (a biological sample can have several SGs, and a participant several samples)
 
 **Participant**:
-The individual an SG's sample came from, identified by an external ID. It's the sample name in a seqr VCF.
+The individual an SG's biological sample came from, identified by an external ID (e.g. `IND001`). seqr calls it the
+individual ID. In a seqr VCF it replaces the SG ID as the header ID.
+_Avoid_: sample
+
+**Header ID**:
+The ID heading one genotype column in a VCF's `#CHROM` line: an SG ID in the dataset VCFs, a participant ID in a
+seqr VCF. The VCF spec and bcftools call it a sample ID (hence `bcftools reheader --samples`), which is why it's
+avoided here.
+_Avoid_: sample ID, sample name
 
 **Sequencing type**:
 `genome` (WGS) or `exome` (WES). Every run handles exactly one.
@@ -123,6 +131,6 @@ annotations (AC, AN, AF and VQSR's) are those computed across the whole callset,
 Registered in the dataset's own Metamist project.
 
 **Seqr VCF**:
-A dataset VCF with each SG's sample named by its participant instead, for datasets loaded into seqr. Made from the
-finished dataset VCF, by renaming the samples in its header. A participant with several SGs keeps only its preferred
-one (`seqr_preferred_sgs`), and the others are cut out.
+A dataset VCF with each SG ID in its header replaced by the SG's participant ID, for datasets loaded into seqr. Made
+from the finished dataset VCF, by reheadering it. A participant with several SGs keeps only its preferred one
+(`seqr_preferred_sgs`), and the others are cut out.

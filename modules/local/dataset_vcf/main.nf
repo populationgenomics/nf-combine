@@ -1,9 +1,9 @@
 include { shellHelpers } from '../shell'
 
 /*
- * A seqr_vcf dataset's plan (planDatasetVcfs() in main.nf) -> [the SG -> participant pairs of the SGs in its seqr VCF,
- * for `bcftools reheader --samples`, and their participants in the VCF's sample order (plan.seqr_sgs), to keep and to
- * check the result by], each as quoted words for printf.
+ * A seqr_vcf dataset's plan (planDatasetVcfs() in main.nf) -> [an SG ID -> participant ID pair for each SG in its seqr
+ * VCF, for `bcftools reheader --samples`, and those participant IDs in the VCF header's order (plan.seqr_sgs), to keep
+ * and to check the result by], each as quoted words for printf.
  */
 def participantLists(plan) {
     [
@@ -61,7 +61,7 @@ process SPLIT_DATASET_FRAGMENTS {
     scratch=\$(mktemp -d)
     trap 'rm -rf "\$scratch"' EXIT
 
-    # SG, kept as named, dataset: +split writes <dataset>.vcf.gz for each, its samples in this order
+    # SG ID, kept as it is, dataset: +split writes <dataset>.vcf.gz for each, its SG IDs in this order
     printf '%s\\t-\\t%s\\n' ${groups} > groups.txt
 
     positions=(${fragments.collect { fragment -> fragment[0] }.join(' ')})
@@ -160,8 +160,8 @@ process COMPOSE_DATASET_VCF {
     fi
 
     # exactly the dataset's SGs, in order
-    printf '%s\\n' ${plan.sgs.join(' ')} > expected_samples.txt
-    check_samples ${header} expected_samples.txt "${plan.name}: the dataset fragments' samples aren't the dataset's SGs"
+    printf '%s\\n' ${plan.sgs.join(' ')} > expected_sgs.txt
+    check_header_ids ${header} expected_sgs.txt "${plan.name}: the fragments' header IDs aren't the dataset's SG IDs"
 
     # the header, compressed alone, without its EOF block, to go first in the compose; and the EOF block, to go last
     bcftools view --no-version -Oz -o header.vcf.bgz ${header}
@@ -196,15 +196,17 @@ process COMPOSE_DATASET_VCF {
 }
 
 /*
- * A dataset's VCF -> the same VCF with each SG's sample renamed to its participant's primary external ID (from the
- * sample sheet), indexed, at plan.seqr_output. Only for the datasets in params.seqr_vcf missing a seqr VCF: straight
- * after the dataset VCF is composed (COMPOSE_DATASET_VCF), or on its own, when the dataset VCF already exists.
+ * A dataset's VCF -> its seqr VCF, at plan.seqr_output: the same VCF, with each SG ID in the header replaced by its
+ * participant's primary external ID (from the sample sheet), which seqr reads as the individual ID, and indexed. Only
+ * for the datasets in params.seqr_vcf missing a seqr VCF: straight after the dataset VCF is composed
+ * (COMPOSE_DATASET_VCF), or on its own, when the dataset VCF already exists. (bcftools calls the header IDs sample IDs,
+ * hence its --samples options. Here they're SG IDs going in, and participant IDs coming out.)
  *
- * A participant with several SGs keeps only its preferred one (params.seqr_preferred_sgs, seqrSamples() in main.nf).
- * reheader leaves the samples it isn't given a name for as they are, so the others are then cut out, keeping only the
- * rows where a kept sample has an alt allele, as the dataset VCF does for its SGs (SPLIT_DATASET_FRAGMENTS). INFO is
- * left as computed across the whole callset (--no-update). Unlike reheader, that rewrites every record, so it's only
- * done when an SG is left out.
+ * A participant with several SGs keeps only its preferred one (params.seqr_preferred_sgs, seqrParticipants() in
+ * main.nf). reheader leaves an SG ID it isn't given a participant ID for as it is, so those SGs are then cut out, by
+ * keeping only the expected participant IDs, and only the rows where one of them has an alt allele, as the dataset VCF
+ * does for its SGs (SPLIT_DATASET_FRAGMENTS). INFO is left as computed across the whole callset (--no-update). Unlike
+ * reheader, that rewrites every record, so it's only done when an SG is left out.
  *
  * The VCF is copied into a scratch directory on the task's disk (not the work directory, which would keep it), and
  * everything there is deleted when the task ends, whether or not it succeeds. bcftools reheader only rewrites the
@@ -235,24 +237,27 @@ process REHEADER_VCF {
     scratch=\$(mktemp -d)
     trap 'rm -rf "\$scratch"' EXIT
 
-    printf '%s\\t%s\\n' ${pairs} > participants.txt
-    printf '%s\\n' ${expected} > expected_samples.txt
+    # SG ID, then the participant ID that replaces it in the header
+    printf '%s\\t%s\\n' ${pairs} > sg_to_participant.txt
+    # the participant IDs the seqr VCF's header must hold, in order
+    printf '%s\\n' ${expected} > expected_participants.txt
 
     gcloud storage cp ${vcf} \$scratch/input.vcf.bgz
-    bcftools reheader --samples participants.txt --output \$scratch/seqr.vcf.bgz \$scratch/input.vcf.bgz
+    bcftools reheader --samples sg_to_participant.txt --output \$scratch/seqr.vcf.bgz \$scratch/input.vcf.bgz
     rm \$scratch/input.vcf.bgz
 
     if ${subset}; then
-        # only the kept SGs' samples, and the rows where one of them has an alt allele
+        # keep only the expected participant IDs, dropping the SGs left out (still under their SG IDs), and only the
+        # rows where a kept participant has an alt allele
         mv \$scratch/seqr.vcf.bgz \$scratch/reheadered.vcf.bgz
-        bcftools view --no-version --no-update --samples-file expected_samples.txt --min-ac 1 \\
+        bcftools view --no-version --no-update --samples-file expected_participants.txt --min-ac 1 \\
             --threads ${task.cpus} -Oz -o \$scratch/seqr.vcf.bgz \$scratch/reheadered.vcf.bgz
         rm \$scratch/reheadered.vcf.bgz
     fi
 
-    # every sample renamed, in the same order
-    check_samples \$scratch/seqr.vcf.bgz expected_samples.txt \\
-        "${plan.name}: the reheadered VCF's samples aren't the expected participants"
+    # the header holds exactly the expected participant IDs, in order: no SG ID is left
+    check_header_ids \$scratch/seqr.vcf.bgz expected_participants.txt \\
+        "${plan.name}: the seqr VCF's header IDs aren't the expected participant IDs"
 
     bcftools index --tbi --threads ${task.cpus} \$scratch/seqr.vcf.bgz
     gcloud storage cp \$scratch/seqr.vcf.bgz ${plan.seqr_output}
@@ -262,7 +267,7 @@ process REHEADER_VCF {
     stub:
     def (pairs, _expected) = participantLists(plan)
     """
-    printf '%s\\t%s\\n' ${pairs} > participants.txt
+    printf '%s\\t%s\\n' ${pairs} > sg_to_participant.txt
     echo "would reheader ${vcf} with participant IDs, to ${plan.seqr_output}"
     """
 }

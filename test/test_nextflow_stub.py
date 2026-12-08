@@ -549,7 +549,8 @@ def test_real_split_and_compose(run, sheet, tmp_path, preferred):  # noqa: PLR09
     (nothing is densified), with real bcftools, merge_tbi.py and write_compose_script.py, and gcloud faked on local
     paths. ds has CPG1 and CPG2, and a seqr VCF, reheadered from its composed dataset VCF; ds2 has CPG3. Each VCF must
     hold exactly the records `bcftools view --min-ac 1` keeps for its SGs, and its index must find them as tabix's own
-    index does. With a preferred SG, CPG1 and CPG2 are one participant's, P1, and the seqr VCF holds only CPG2, as P1.
+    index does. With a preferred SG, CPG1 and CPG2 are one participant's, P1, and the seqr VCF holds only CPG2, with
+    its SG ID replaced by P1.
     """
     rows = read_tsv(sheet)
     rows[2]['dataset'] = 'ds2'
@@ -591,6 +592,7 @@ def test_real_split_and_compose(run, sheet, tmp_path, preferred):  # noqa: PLR09
     assert task_names(tasks, 'REHEADER_VCF') == ['REHEADER_VCF (' + f'{vds_name(SGS, [])}_ds)']
 
     ds2_vcf = out / 'ds2' / 'genome' / 'joint_vcf' / f'{vds_name(SGS, [])}.vcf.bgz'
+    # each VCF, the SGs whose genotypes it holds, and its header IDs: SG IDs, or participant IDs in the seqr VCF
     outputs = [
         (dataset_vcf(out), ['CPG1', 'CPG2'], ['CPG1', 'CPG2']),
         (
@@ -599,14 +601,14 @@ def test_real_split_and_compose(run, sheet, tmp_path, preferred):  # noqa: PLR09
         ),
         (ds2_vcf, ['CPG3'], ['CPG3']),
     ]
-    for i, (vcf, samples, names_as) in enumerate(outputs):
+    for i, (vcf, sgs, header_ids) in enumerate(outputs):
         assert Path(f'{vcf}.tbi').exists()
         query = subprocess.run(['bcftools', 'query', '-l', vcf], check=True, capture_output=True, text=True)
-        assert query.stdout.split() == names_as
+        assert query.stdout.split() == header_ids
 
         expected = tmp_path / f'expected_{i}.vcf.bgz'
         subprocess.run(
-            ['bcftools', 'view', '--no-version', '--no-update', '-s', ','.join(samples), '--min-ac', '1',
+            ['bcftools', 'view', '--no-version', '--no-update', '-s', ','.join(sgs), '--min-ac', '1',
              '-Oz', '-o', expected, callset],
             check=True,
         )  # fmt: skip
@@ -712,7 +714,7 @@ def test_a_preferred_sg_alone_is_named_for_its_participant(run, sheet, tmp_path)
     result, _out, tasks = run('--seqr_vcf', PROJECT, '--seqr_preferred_sgs', 'CPG2')
     assert result.returncode == 0, result.stdout + result.stderr
     assert "aren't the SGs of a participant with several" not in result.stdout + result.stderr
-    assert task_output(tmp_path, tasks, 'REHEADER_VCF', 'participants.txt') == 'CPG2\tP1\nCPG3\tCPG3-EXT\n'
+    assert task_output(tmp_path, tasks, 'REHEADER_VCF', 'sg_to_participant.txt') == 'CPG2\tP1\nCPG3\tCPG3-EXT\n'
 
 
 @pytest.mark.parametrize(
@@ -762,7 +764,7 @@ def test_list_params_from_a_params_file(run, sheet, tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert '--seqr_vcf names other, which has no SGs in the sample sheet' in result.stdout + result.stderr
     assert "--seqr_preferred_sgs: [CPG9] aren't the SGs" in result.stdout + result.stderr
-    assert task_output(tmp_path, tasks, 'REHEADER_VCF', 'participants.txt') == 'CPG2\tP1\nCPG3\tCPG3-EXT\n'
+    assert task_output(tmp_path, tasks, 'REHEADER_VCF', 'sg_to_participant.txt') == 'CPG2\tP1\nCPG3\tCPG3-EXT\n'
 
 
 def test_real_reheader_commands_as_rendered(run, sheet, tmp_path):
@@ -804,6 +806,6 @@ def test_real_reheader_commands_as_rendered(run, sheet, tmp_path):
     workdir = next(t for t in tasks if t['name'].startswith('REHEADER_VCF'))['hash']
     workdir = next((tmp_path / 'work').glob(f'{workdir}*'))
     assert not list(workdir.glob('*.vcf.bgz*'))
-    assert task_output(tmp_path, tasks, 'REHEADER_VCF', 'participants.txt') == (
+    assert task_output(tmp_path, tasks, 'REHEADER_VCF', 'sg_to_participant.txt') == (
         'CPG1\tCPG1-EXT\nCPG2\tCPG2-EXT\nCPG3\tCPG3-EXT\n'
     )
