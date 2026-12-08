@@ -1,14 +1,14 @@
 include { shellHelpers } from '../shell'
 
 /*
- * A seqr_vcf dataset's plan (planDatasetVcfs() in main.nf) -> [its SG -> participant pairs, for `bcftools reheader
- * --samples`, and its participants in the VCF's sample order (plan.sgs), to check the result], each as quoted words
- * for printf.
+ * A seqr_vcf dataset's plan (planDatasetVcfs() in main.nf) -> [the SG -> participant pairs of the SGs in its seqr VCF,
+ * for `bcftools reheader --samples`, and their participants in the VCF's sample order (plan.seqr_sgs), to keep and to
+ * check the result by], each as quoted words for printf.
  */
 def participantLists(plan) {
     [
-        plan.sgs.collect { sg -> "'${sg}' '${plan.participants[sg]}'" }.join(' '),
-        plan.sgs.collect { sg -> "'${plan.participants[sg]}'" }.join(' '),
+        plan.seqr_sgs.collect { sg -> "'${sg}' '${plan.participants[sg]}'" }.join(' '),
+        plan.seqr_sgs.collect { sg -> "'${plan.participants[sg]}'" }.join(' '),
     ]
 }
 
@@ -200,6 +200,12 @@ process COMPOSE_DATASET_VCF {
  * sample sheet), indexed, at plan.seqr_output. Only for the datasets in params.seqr_vcf missing a seqr VCF: straight
  * after the dataset VCF is composed (COMPOSE_DATASET_VCF), or on its own, when the dataset VCF already exists.
  *
+ * A participant with several SGs keeps only its preferred one (params.seqr_preferred_sgs, seqrSamples() in main.nf).
+ * reheader leaves the samples it isn't given a name for as they are, so the others are then cut out, keeping only the
+ * rows where a kept sample has an alt allele, as the dataset VCF does for its SGs (SPLIT_DATASET_FRAGMENTS). INFO is
+ * left as computed across the whole callset (--no-update). Unlike reheader, that rewrites every record, so it's only
+ * done when an SG is left out.
+ *
  * The VCF is copied into a scratch directory on the task's disk (not the work directory, which would keep it), and
  * everything there is deleted when the task ends, whether or not it succeeds. bcftools reheader only rewrites the
  * header and copies the rest of the file block by block, but it writes a new file, so the disk holds two copies.
@@ -222,6 +228,7 @@ process REHEADER_VCF {
 
     script:
     def (pairs, expected) = participantLists(plan)
+    def subset = plan.seqr_sgs != plan.sgs
     """
     ${shellHelpers()}
 
@@ -235,6 +242,14 @@ process REHEADER_VCF {
     bcftools reheader --samples participants.txt --output \$scratch/seqr.vcf.bgz \$scratch/input.vcf.bgz
     rm \$scratch/input.vcf.bgz
 
+    if ${subset}; then
+        # only the kept SGs' samples, and the rows where one of them has an alt allele
+        mv \$scratch/seqr.vcf.bgz \$scratch/reheadered.vcf.bgz
+        bcftools view --no-version --no-update --samples-file expected_samples.txt --min-ac 1 \\
+            --threads ${task.cpus} -Oz -o \$scratch/seqr.vcf.bgz \$scratch/reheadered.vcf.bgz
+        rm \$scratch/reheadered.vcf.bgz
+    fi
+
     # every sample renamed, in the same order
     check_samples \$scratch/seqr.vcf.bgz expected_samples.txt \\
         "${plan.name}: the reheadered VCF's samples aren't the expected participants"
@@ -245,7 +260,9 @@ process REHEADER_VCF {
     """
 
     stub:
+    def (pairs, _expected) = participantLists(plan)
     """
+    printf '%s\\t%s\\n' ${pairs} > participants.txt
     echo "would reheader ${vcf} with participant IDs, to ${plan.seqr_output}"
     """
 }

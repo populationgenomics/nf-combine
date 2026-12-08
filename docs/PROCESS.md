@@ -227,11 +227,15 @@ Only for the datasets listed in `seqr_vcf`. Each one's VCF is written a second t
 participant's primary external ID (the sample sheet's `participant` column) rather than its SG ID. Datasets whose
 seqr VCF index already exists are skipped.
 
+A participant can have several SGs of the run's sequencing type in one dataset, two exome samples say. Only one can be
+named for it, so the one to keep is listed in `seqr_preferred_sgs`, and the others are left out of the seqr VCF. They
+are still combined, and still in the dataset VCF.
+
 It's always made from the finished dataset VCF, by `REHEADER_VCF`: straight after the dataset VCF is composed
 (step 7), or on its own, when the dataset VCF already exists, with or without `--vqsr` or a VQSR checkpoint. The task
-copies the dataset's VCF to a scratch folder on its own disk, renames the samples with `bcftools reheader`, checks that
-every sample was renamed, indexes the result, and uploads the VCF and then its index. The scratch folder is deleted
-when the task ends, whether it succeeds or not.
+copies the dataset's VCF to a scratch folder on its own disk, renames the samples with `bcftools reheader`, cuts out
+any SGs left out (`bcftools view --no-update --min-ac 1`), checks that every sample was renamed, indexes the result,
+and uploads the VCF and then its index. The scratch folder is deleted when the task ends, whether it succeeds or not.
 
 *Why it isn't composed like the dataset VCF:* it used to be, from the same dataset fragments under a renamed header,
 with its own merged index. That was a second route to keep right, and a seqr VCF missing beside an existing dataset
@@ -240,12 +244,21 @@ VCF meant splitting the whole checkpoint again just to rename samples. Reheaderi
 VCF's index doesn't fit. Indexing reads the seqr VCF once in full, which is accepted for the few datasets that get
 one. *Disk:* the VCF twice, before and after reheadering, plus 20 GB.
 
+*Why the rows are cut down with the SGs:* like the dataset VCF, which only keeps the rows where one of its SGs has an
+alt allele, the seqr VCF only keeps those where one of its own does: a row whose only alt was in an SG left out is
+dropped. INFO, AC and AN included, is left as computed across the whole callset, as in the dataset VCF. Cutting out
+samples rewrites every record, unlike reheadering, so it's only done for a dataset with an SG left out.
+*Why it isn't in the name:* which SGs are left out isn't part of `<name>_seqr.vcf.bgz`, so changing
+`seqr_preferred_sgs` doesn't remake an existing seqr VCF. Delete it first.
+
 *Why scratch, not the work directory:* anything in the work directory is kept, so a copy of every dataset VCF would
 pile up there. *Why the index goes last:* if it exists, the VCF before it is complete.
 
-*Why it's checked before combining:* a seqr VCF needs every SG in the dataset to have a participant ID, and no two
-SGs to share one, or two samples would have the same name. The run checks this as soon as the sample sheet is built,
-before any cluster starts. A dataset listed in `seqr_vcf` with no SGs in the sheet only gets a warning.
+*Why it's checked before combining:* a seqr VCF needs every SG in the dataset to have a participant ID, and every
+participant with several SGs to have exactly one of them in `seqr_preferred_sgs`, or two samples would have the same
+name. The run checks this as soon as the sample sheet is built, before any cluster starts. A dataset listed in
+`seqr_vcf` with no SGs in the sheet only gets a warning, as does an SG in `seqr_preferred_sgs` that picks nothing:
+not in the sheet, its participant's only SG, or not in a `seqr_vcf` dataset.
 
 ---
 

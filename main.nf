@@ -6,7 +6,8 @@
  * VQSR's results are copied onto the whole fragments (with genotypes): the annotated fragments, kept in the temp bucket
  * as the VQSR checkpoint. Each is split into one dataset fragment per dataset, and each dataset's fragments are joined
  * in its temp bucket into its dataset VCF, which is registered in the dataset's Metamist project. Datasets in seqr_vcf
- * also get a copy of theirs with the samples named by participant, not SG.
+ * also get a copy of theirs with the samples named by participant, not SG: for a participant with several SGs, only
+ * its preferred one (seqr_preferred_sgs).
  */
 
 include { BUILD_SAMPLESHEET } from './modules/local/build_samplesheet'
@@ -33,6 +34,7 @@ params {
     register: Boolean
     output_root: String?
     seqr_vcf: String? // or a list, from a config file
+    seqr_preferred_sgs: String? // or a list, from a config file
 
     // only the run's sequencing type's are needed: validateParams() checks them
     exome_combiner_intervals: String?
@@ -169,6 +171,11 @@ def seqrDatasets() {
     params.seqr_vcf ? idList(params.seqr_vcf).unique() : []
 }
 
+// for each participant with several SGs in a seqr_vcf dataset, the one SG in its seqr VCF (seqrSamples())
+def seqrPreferredSgs() {
+    params.seqr_preferred_sgs ? idList(params.seqr_preferred_sgs).unique() : []
+}
+
 // what the params block can't check: allowed values, and params that are needed together or not at all
 def validateParams() {
     if (!(params.sequencing_type in ['genome', 'exome'])) {
@@ -193,9 +200,50 @@ def validateParams() {
 }
 
 /*
+ * A seqr_vcf dataset's sheet rows -> the SGs in its seqr VCF, each named for its participant. A participant's SG is
+ * its only one, or, if it has several (two exome samples, say), the one of them in seqr_preferred_sgs: the others are
+ * left out of the seqr VCF, though they're still in the dataset VCF. Returns [participants: [SG: participant] for
+ * the SGs in the seqr VCF, dropped: [SG: the participant's preferred SG] for those left out, contested: every SG of a
+ * participant with several, errors: why the samples can't be named]. Every SG needs a participant ID, and every
+ * participant with several SGs exactly one preferred SG.
+ */
+def seqrSamples(dataset, rows) {
+    def preferred = seqrPreferredSgs().toSet()
+    def errors = []
+    def missing = rows.findAll { row -> !row.participant }.collect { row -> row.sg_id }
+    if (missing) {
+        errors << "${dataset}: no participant ID for ${missing}"
+    }
+    def participants = [:]
+    def dropped = [:]
+    def contested = []
+    rows.findAll { row -> row.participant }.groupBy { row -> row.participant }.each { participant, shared ->
+        def sgs = shared.collect { row -> row.sg_id }.toSorted()
+        if (sgs.size() == 1) {
+            participants[sgs[0]] = participant
+            return
+        }
+        contested.addAll(sgs)
+        def chosen = sgs.findAll { sg -> sg in preferred }
+        if (chosen.size() == 1) {
+            participants[chosen[0]] = participant
+            (sgs - chosen).each { sg -> dropped[sg] = chosen[0] }
+        }
+        else if (chosen) {
+            errors << "${dataset}: participant ${participant} has several SGs in --seqr_preferred_sgs: ${chosen}"
+        }
+        else {
+            errors << "${dataset}: participant ${participant} has several SGs: ${sgs}: put one in --seqr_preferred_sgs"
+        }
+    }
+    [participants: participants, dropped: dropped, contested: contested, errors: errors]
+}
+
+/*
  * The sheet's participant IDs become the sample names of the seqr VCFs, so in each seqr_vcf dataset every SG needs
- * one, and no two SGs can share one. Checked before anything is combined. A seqr_vcf dataset with no SGs in the
- * sheet gets no VCF, so it's warned about.
+ * one, and a participant with several SGs needs one of them in seqr_preferred_sgs (seqrSamples()). Checked before
+ * anything is combined. A seqr_vcf dataset with no SGs in the sheet gets no VCF, so it's warned about, as is each SG
+ * in seqr_preferred_sgs that picks nothing: not the SG of a participant with several in a seqr_vcf dataset.
  */
 def checkSeqrParticipants(sheet) {
     def by_dataset = sheet.splitCsv(header: true, sep: '\t').groupBy { row -> row.dataset }
@@ -203,16 +251,21 @@ def checkSeqrParticipants(sheet) {
         log.warn("--seqr_vcf names ${dataset}, which has no SGs in the sample sheet: it gets no VCF")
     }
     def errors = []
+    def contested = []
     by_dataset.subMap(seqrDatasets()).each { dataset, rows ->
-        def missing = rows.findAll { row -> !row.participant }.collect { row -> row.sg_id }
-        if (missing) {
-            errors << "${dataset}: no participant ID for ${missing}"
+        def samples = seqrSamples(dataset, rows)
+        errors.addAll(samples.errors)
+        contested.addAll(samples.contested)
+        samples.dropped.each { sg, kept ->
+            log.info("${dataset}: ${sg} is left out of the seqr VCF, as its participant's preferred SG is ${kept}")
         }
-        rows.findAll { row -> row.participant }.groupBy { row -> row.participant }.each { participant, shared ->
-            if (shared.size() > 1) {
-                errors << "${dataset}: participant ${participant} has several SGs: ${shared.collect { row -> row.sg_id }}"
-            }
-        }
+    }
+    def unused = seqrPreferredSgs() - contested
+    if (unused) {
+        log.warn(
+            "--seqr_preferred_sgs: ${unused} aren't the SGs of a participant with several in a --seqr_vcf dataset, " +
+            "so pick nothing"
+        )
     }
     if (errors) {
         error("Can't name the seqr VCF samples by participant:\n${errors.join('\n')}")
@@ -318,8 +371,9 @@ def planVqsr(densify_plan) {
  * written; both are named for the VDS, and left to the bucket's lifecycle rules.
  *
  * A seqr_vcf dataset's plan also has seqr_output, beside the VCF: the same VCF, with each SG's sample renamed to
- * its participant ID (checkSeqrParticipants()), made from the dataset VCF (REHEADER_VCF). Its index is written last,
- * so if that exists, the VCF is done.
+ * its participant ID, made from the dataset VCF (REHEADER_VCF). seqr_sgs are the SGs in it: sgs, less any left out
+ * for their participant's preferred SG (seqrSamples()). Its index is written last, so if that exists, the VCF is done.
+ * Which SGs are left out isn't part of its name: change seqr_preferred_sgs, and an existing seqr VCF isn't remade.
  *
  * make_vcf and make_seqr are what's missing, and so what's to be made: the dataset VCF, and the seqr VCF (never, for
  * a dataset without one). Everything downstream reads them, rather than working it out from done and seqr_done.
@@ -348,9 +402,13 @@ def planDatasetVcfs(sheet) {
         if (dataset in seqrDatasets()) {
             def seqr_output = "${root}/${params.sequencing_type}/joint_vcf/${vds}_seqr.vcf.bgz"
             def seqr_done = file("${seqr_output}.tbi").exists()
+            def participants = seqrSamples(dataset, rows).participants
             plan += [
                 seqr_output: seqr_output,
-                participants: rows.collectEntries { row -> [row.sg_id, row.participant] },
+                // sorted, as the seqr VCF keeps the dataset VCF's sample order. sgs, less any SG left out
+                // (seqrSamples())
+                seqr_sgs: participants.keySet().toSorted(),
+                participants: participants,
                 seqr_done: seqr_done,
                 make_seqr: !seqr_done,
             ]

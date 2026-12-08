@@ -33,7 +33,8 @@ those buckets, for every dataset, as well.
 | `refresh`                                               | optional list of SG IDs to refresh. Refreshing is the removal of gVCF content, followed by re-adding from the same source path. Typically done when the SG should be included, but a gVCF was truncated/malformed                                                           |
 | `genome_combiner_intervals`, `exome_combiner_intervals` | the regions BED the combiner partitions on, chosen by `sequencing_type`. Both default to variant-balanced BEDs under `gs://cpg-common-main/rd_references/` (1000 intervals for genome, 500 for exome). The run refuses to start if the one for its sequencing type is unset |
 | `genome_densify_intervals`, `exome_densify_intervals`   | the coarser BEDs (500 for genome, 100 for exome) the VDS is read on when densifying. They set the dense MT's partitions, so the number of sites-only shards and whole fragments. Must be `gs://` paths                                                                      |
-| `seqr_vcf`                                              | optional list of datasets whose VCF is also written with participant IDs as the sample names, as `<name>_seqr.vcf.bgz`, indexed. Each of their SGs needs a participant ID, and no two can share one                                                                         |
+| `seqr_vcf`                                              | optional list of datasets whose VCF is also written with participant IDs as the sample names, as `<name>_seqr.vcf.bgz`, indexed. Each of their SGs needs a participant ID, and a participant with several SGs needs one in `seqr_preferred_sgs`                             |
+| `seqr_preferred_sgs`                                    | optional list of SGs: for each participant with several SGs in a `seqr_vcf` dataset, the one in its seqr VCF. The others are left out of it, but not the dataset VCF. Changing it doesn't remake an existing seqr VCF                                                       |
 | `vqsr`                                                  | default `true`. If `false`, there's no VQSR, and no dataset VCF is split, even from an existing VQSR checkpoint. A seqr VCF missing beside an existing dataset VCF is still made, by `REHEADER_VCF`                                                                         |
 | `vqsr_shards_per_job`, `annotate_fragments_per_job`     | how many sites-only shards each VQSR task handles, and how many whole fragments each task copying VQSR's results onto them handles. Both default to 30                                                                                                                      |
 | `split_fragments_per_job`                               | how many annotated fragments each task splitting them into dataset fragments handles. Defaults to 30                                                                                                                                                                        |
@@ -238,7 +239,9 @@ linked to the dataset's SGs (`REGISTER_DATASET_VCF`), unless `register` is off.
 For the datasets in `seqr_vcf`, `REHEADER_VCF` then makes `<name>_seqr.vcf.bgz` from the dataset VCF, whether this
 run composed it or it already existed (with or without `vqsr` or a checkpoint): it copies the VCF to the task's disk,
 renames each SG to its participant with `bcftools reheader`, indexes the result, and uploads it, index last. The
-renamed header changes every record's offset, so the dataset VCF's index can't be reused.
+renamed header changes every record's offset, so the dataset VCF's index can't be reused. A participant with several
+SGs keeps only its preferred one (`seqr_preferred_sgs`): the others are cut out after reheadering, with
+`bcftools view --no-update --min-ac 1`, so only the rows where a kept sample has an alt allele are left.
 See [PROCESS.md](PROCESS.md) for the steps and the reasons behind them.
 
 ### 7. Run records

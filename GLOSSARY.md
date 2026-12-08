@@ -124,4 +124,5 @@ Registered in the dataset's own Metamist project.
 
 **Seqr VCF**:
 A dataset VCF with each SG's sample named by its participant instead, for datasets loaded into seqr. Made from the
-finished dataset VCF, by renaming the samples in its header.
+finished dataset VCF, by renaming the samples in its header. A participant with several SGs keeps only its preferred
+one (`seqr_preferred_sgs`), and the others are cut out.

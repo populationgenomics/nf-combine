@@ -10,6 +10,7 @@ Nextflow/Seqera workflow for combining gVCFs into VDSs, and downstream processin
 5. Runs per-fragment splitting, to extract each Dataset's contents from the joint-call
 6. Joins each single-Dataset VCF into a whole using `gcloud .. compose`
    * for each Dataset required in Seqr, reheader the Dataset VCF with Seqr-ready identities
+   * where an individual has several SGs in a Dataset, `seqr_preferred_sgs` picks the one in its Seqr VCF
 
 For overall design and iterations, see [docs/DESIGN.md](docs/DESIGN.md).
 
