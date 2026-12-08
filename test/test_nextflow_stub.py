@@ -741,6 +741,30 @@ def test_a_preferred_sg_that_picks_nothing_is_warned_about(run, sheet, tmp_path,
     )
 
 
+def test_list_params_from_a_params_file(run, sheet, tmp_path):
+    """
+    cohorts, seqr_vcf and seqr_preferred_sgs as lists in a YAML params file (commented, as in
+    production-pipelines-configuration), not comma-separated strings: each item is one ID, trimmed.
+    """
+    rows = read_tsv(sheet)
+    rows[0]['participant'] = rows[1]['participant'] = 'P1'
+    write_sheet(rows, str(sheet))
+    touch(dataset_vcf(tmp_path / 'results'))
+    params = tmp_path / 'params.yaml'
+    params.write_text(
+        'cohorts:\n  - COH1\n  - COH2\n'
+        # a stray space, as once crept into a seqr_vcf list
+        f"seqr_vcf:\n  - other\n  - '{PROJECT} '\n"
+        'seqr_preferred_sgs:\n  # P1: keep CPG2, drop CPG1\n  - CPG2\n  - CPG9\n'
+    )
+
+    result, _out, tasks = run('-params-file', str(params), inputs=())
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '--seqr_vcf names other, which has no SGs in the sample sheet' in result.stdout + result.stderr
+    assert "--seqr_preferred_sgs: [CPG9] aren't the SGs" in result.stdout + result.stderr
+    assert task_output(tmp_path, tasks, 'REHEADER_VCF', 'participants.txt') == 'CPG2\tP1\nCPG3\tCPG3-EXT\n'
+
+
 def test_real_reheader_commands_as_rendered(run, sheet, tmp_path):
     """
     A real (not stub) run whose VDS and dataset VCF already exist, so it only reheaders (nothing is densified), with

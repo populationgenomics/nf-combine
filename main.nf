@@ -19,22 +19,24 @@ include { SPLIT_DATASET_FRAGMENTS ; COMPOSE_DATASET_VCF ; REHEADER_VCF ; REGISTE
 /*
  * Types only: the defaults are in nextflow.config, which conf/base.config reads before this script is parsed.
  * Nextflow converts command-line values to these types (`--force false` is a Boolean), and fails the run if a
- * param without `?` has no value.
+ * param without `?` has no value. The ID lists are Objects, read by idList(): a comma-separated String on the command
+ * line, or a list from a params file (YAML or JSON) or config file. Typed String, a list would become the String
+ * '[a, b]'; typed List<String>, a command-line value would be refused.
  */
 params {
     dataset: String
     sequencing_type: String
     accessLevel: String
     arGuid: String
-    cohorts: String  // or a list, from a config file
+    cohorts: Object // a String, or a list (idList())
 
     force: Boolean
     base_vds: String?
-    refresh: String? // or a list, from a config file
+    refresh: Object? // a String, or a list (idList())
     register: Boolean
     output_root: String?
-    seqr_vcf: String? // or a list, from a config file
-    seqr_preferred_sgs: String? // or a list, from a config file
+    seqr_vcf: Object? // a String, or a list (idList())
+    seqr_preferred_sgs: Object? // a String, or a list (idList())
 
     // only the run's sequencing type's are needed: validateParams() checks them
     exome_combiner_intervals: String?
@@ -153,9 +155,11 @@ def uriOf(path) {
     (path.scheme == 'file' ? path.toString() : path.toUriString()).replaceAll('/+$', '')
 }
 
-// a list from config, or a comma/space separated string from the command line
+// a list from a params or config file, or a comma/space separated string from the command line. Each ID is trimmed,
+// so a stray space in a list item can't make it miss
 def idList(param) {
-    (param instanceof List) ? param : param.toString().tokenize(', ')
+    def ids = (param instanceof List) ? param : param.toString().tokenize(', ')
+    ids.collect { id -> id.toString().trim() }.findAll { id -> id }
 }
 
 def combinerIntervals() {
