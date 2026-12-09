@@ -444,8 +444,8 @@ def test_an_existing_dataset_vcf_is_not_split_again(run, tmp_path):
     assert not task_names(tasks, 'SPLIT_DATASET_FRAGMENTS')
 
 
-def test_a_missing_seqr_vcf_is_composed_from_the_checkpoint(run, tmp_path):
-    """The dataset VCF exists, so only the seqr VCF is composed: from the checkpoint, not by reheadering."""
+def test_a_missing_seqr_vcf_is_reheadered_not_split_from_the_checkpoint(run, tmp_path):
+    """The dataset VCF exists, so the seqr VCF is made from it, and the checkpoint isn't split."""
     out = tmp_path / 'results'
     touch(vds_path(out) / 'variant_data' / '_SUCCESS')
     write_checkpoint(out)
@@ -453,10 +453,24 @@ def test_a_missing_seqr_vcf_is_composed_from_the_checkpoint(run, tmp_path):
     result, out, tasks = run('--vqsr', 'true', '--seqr_vcf', PROJECT)
     assert result.returncode == 0, result.stdout + result.stderr
     assert not task_names(tasks, 'DENSIFY')
-    assert not task_names(tasks, 'REHEADER_VCF')
-    assert len(task_names(tasks, 'SPLIT_DATASET_FRAGMENTS')) == 1
+    assert not task_names(tasks, 'SPLIT_DATASET_FRAGMENTS')
+    assert not task_names(tasks, 'COMPOSE_DATASET_VCF')
+    assert len(task_names(tasks, 'REHEADER_VCF')) == 1
+    assert str(dataset_vcf(out, '_seqr')) in task_output(tmp_path, tasks, 'REHEADER_VCF')
+
+
+def test_a_seqr_vcf_is_reheadered_from_the_dataset_vcf_just_composed(run, tmp_path):
+    """Neither VCF exists: the dataset VCF alone is composed, then the seqr VCF is made from it."""
+    out = tmp_path / 'results'
+    touch(vds_path(out) / 'variant_data' / '_SUCCESS')
+    write_checkpoint(out)
+    result, out, tasks = run('--vqsr', 'true', '--seqr_vcf', PROJECT)
+    assert result.returncode == 0, result.stdout + result.stderr
     compose = task_output(tmp_path, tasks, 'COMPOSE_DATASET_VCF')
-    assert compose.strip().endswith(f', to {dataset_vcf(out, "_seqr")}')
+    assert compose.strip().endswith(f', to {dataset_vcf(out)}')
+    assert len(task_names(tasks, 'REHEADER_VCF')) == 1
+    reheader = task_output(tmp_path, tasks, 'REHEADER_VCF')
+    assert f'would reheader {dataset_vcf(out)} with participant IDs, to {dataset_vcf(out, "_seqr")}' in reheader
 
 
 def test_only_datasets_missing_a_vcf_are_split(run, sheet, tmp_path):
@@ -528,15 +542,21 @@ fi
 @pytest.mark.skipif(
     any(shutil.which(tool) is None for tool in ('bcftools', 'tabix')), reason='bcftools or tabix not installed'
 )
-def test_real_split_and_compose(run, sheet, tmp_path):
+@pytest.mark.parametrize('preferred', [None, 'CPG2'])
+def test_real_split_and_compose(run, sheet, tmp_path, preferred):  # noqa: PLR0915
     """
-    A real (not stub) run whose VDS and VQSR checkpoint already exist, so it only splits and composes (nothing is
-    densified), with real bcftools, merge_tbi.py and write_compose_script.py, and gcloud faked on local paths. ds has
-    CPG1 and CPG2, and a seqr VCF; ds2 has CPG3. Each VCF must hold exactly the records `bcftools view --min-ac 1`
-    keeps for its SGs, and its merged index must find them as tabix's own index does.
+    A real (not stub) run whose VDS and VQSR checkpoint already exist, so it only splits, composes and reheaders
+    (nothing is densified), with real bcftools, merge_tbi.py and write_compose_script.py, and gcloud faked on local
+    paths. ds has CPG1 and CPG2, and a seqr VCF, reheadered from its composed dataset VCF; ds2 has CPG3. Each VCF must
+    hold exactly the records `bcftools view --min-ac 1` keeps for its SGs, and its index must find them as tabix's own
+    index does. With a preferred SG, CPG1 and CPG2 are one participant's, P1, and the seqr VCF holds only CPG2, with
+    its SG ID replaced by P1.
     """
     rows = read_tsv(sheet)
     rows[2]['dataset'] = 'ds2'
+    preference = ('--seqr_preferred_sgs', preferred) if preferred else ()
+    if preferred:
+        rows[0]['participant'] = rows[1]['participant'] = 'P1'
     write_sheet(rows, str(sheet))
     out = tmp_path / 'results'
     touch(vds_path(out) / 'variant_data' / '_SUCCESS')
@@ -562,28 +582,33 @@ def test_real_split_and_compose(run, sheet, tmp_path):
     }
     config = install_fakes(tmp_path, fakes)
     result, out, tasks = run(
-        '-c', str(config), '--vqsr', 'true', '--split_fragments_per_job', '2', '--seqr_vcf', PROJECT, stub=False
-    )
+        '-c', str(config), '--vqsr', 'true', '--split_fragments_per_job', '2', '--seqr_vcf', PROJECT, *preference,
+        stub=False,
+    )  # fmt: skip
     assert result.returncode == 0, result.stdout + result.stderr
     assert not task_names(tasks, 'DENSIFY')
-    assert not task_names(tasks, 'REHEADER_VCF')
     assert len(task_names(tasks, 'SPLIT_DATASET_FRAGMENTS')) == 2
     assert len(task_names(tasks, 'COMPOSE_DATASET_VCF')) == 2
+    assert task_names(tasks, 'REHEADER_VCF') == ['REHEADER_VCF (' + f'{vds_name(SGS, [])}_ds)']
 
     ds2_vcf = out / 'ds2' / 'genome' / 'joint_vcf' / f'{vds_name(SGS, [])}.vcf.bgz'
+    # each VCF, the SGs whose genotypes it holds, and its header IDs: SG IDs, or participant IDs in the seqr VCF
     outputs = [
         (dataset_vcf(out), ['CPG1', 'CPG2'], ['CPG1', 'CPG2']),
-        (dataset_vcf(out, '_seqr'), ['CPG1', 'CPG2'], ['CPG1-EXT', 'CPG2-EXT']),
+        (
+            dataset_vcf(out, '_seqr'),
+            *((['CPG2'], ['P1']) if preferred else (['CPG1', 'CPG2'], ['CPG1-EXT', 'CPG2-EXT'])),
+        ),
         (ds2_vcf, ['CPG3'], ['CPG3']),
     ]
-    for i, (vcf, samples, names_as) in enumerate(outputs):
+    for i, (vcf, sgs, header_ids) in enumerate(outputs):
         assert Path(f'{vcf}.tbi').exists()
         query = subprocess.run(['bcftools', 'query', '-l', vcf], check=True, capture_output=True, text=True)
-        assert query.stdout.split() == names_as
+        assert query.stdout.split() == header_ids
 
         expected = tmp_path / f'expected_{i}.vcf.bgz'
         subprocess.run(
-            ['bcftools', 'view', '--no-version', '--no-update', '-s', ','.join(samples), '--min-ac', '1',
+            ['bcftools', 'view', '--no-version', '--no-update', '-s', ','.join(sgs), '--min-ac', '1',
              '-Oz', '-o', expected, callset],
             check=True,
         )  # fmt: skip
@@ -597,6 +622,13 @@ def test_real_split_and_compose(run, sheet, tmp_path):
         assert whole == want.stdout
         assert whole.count('\n') > 1000
         assert 'AC=99;AN=999' in whole
+
+    # leaving CPG1 out drops the rows where only it has an alt allele
+    n_records = [
+        subprocess.run(['bcftools', 'view', '-H', vcf], check=True, capture_output=True).stdout.count(b'\n')
+        for vcf in (dataset_vcf(out), dataset_vcf(out, '_seqr'))
+    ]
+    assert (n_records[1] < n_records[0]) == bool(preferred)
 
     # the empty dataset fragments weren't uploaded, and nothing but small text files is left in the work directories
     fragment_dir = out / f'{PROJECT}-tmp' / 'genome' / 'nf-combine' / 'dataset_vcf' / vds_name(SGS, []) / 'fragments'
@@ -643,19 +675,26 @@ def test_an_existing_seqr_vcf_is_not_remade(run, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ('participants', 'message'),
+    ('participants', 'preferred', 'message'),
     [
-        (['P1', 'P1', 'P3'], 'ds: participant P1 has several SGs: [CPG1, CPG2]'),
-        (['P1', '', 'P3'], 'ds: no participant ID for [CPG2]'),
+        (['P1', 'P1', 'P3'], (), 'ds: participant P1 has several SGs: [CPG1, CPG2]: put one in --seqr_preferred_sgs'),
+        (['P1', 'P1', 'P3'], ('CPG3',), 'ds: participant P1 has several SGs: [CPG1, CPG2]'),
+        (
+            ['P1', 'P1', 'P1'],
+            ('CPG1,CPG3',),
+            'ds: participant P1 has several SGs in --seqr_preferred_sgs: [CPG1, CPG3]',
+        ),
+        (['P1', '', 'P3'], (), 'ds: no participant ID for [CPG2]'),
     ],
 )
-def test_seqr_vcf_needs_one_participant_per_sg(run, sheet, participants, message):
+def test_seqr_vcf_needs_one_participant_per_sg(run, sheet, participants, preferred, message):
     rows = read_tsv(sheet)
     for row, participant in zip(rows, participants, strict=True):
         row['participant'] = participant
     write_sheet(rows, str(sheet))
 
-    result, _out, tasks = run('--seqr_vcf', PROJECT)
+    preference = ('--seqr_preferred_sgs', *preferred) if preferred else ()
+    result, _out, tasks = run('--seqr_vcf', PROJECT, *preference)
     assert result.returncode != 0
     assert message in result.stdout + result.stderr
     assert not task_names(tasks, 'COMBINE')
@@ -663,6 +702,69 @@ def test_seqr_vcf_needs_one_participant_per_sg(run, sheet, participants, message
     # only the seqr_vcf datasets need participants
     result, _out, _tasks = run()
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_a_preferred_sg_alone_is_named_for_its_participant(run, sheet, tmp_path):
+    """CPG1 and CPG2 are P1's, and CPG2 is preferred: the seqr VCF names it P1, and leaves CPG1 out."""
+    rows = read_tsv(sheet)
+    rows[0]['participant'] = rows[1]['participant'] = 'P1'
+    write_sheet(rows, str(sheet))
+    touch(dataset_vcf(tmp_path / 'results'))
+
+    result, _out, tasks = run('--seqr_vcf', PROJECT, '--seqr_preferred_sgs', 'CPG2')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "aren't the SGs of a participant with several" not in result.stdout + result.stderr
+    assert task_output(tmp_path, tasks, 'REHEADER_VCF', 'sg_to_participant.txt') == 'CPG2\tP1\nCPG3\tCPG3-EXT\n'
+
+
+@pytest.mark.parametrize(
+    ('datasets', 'preferred'),
+    [
+        # CPG1 is P1's only SG
+        ([PROJECT], 'CPG1'),
+        # not in the sheet
+        ([PROJECT], 'CPG9'),
+        # P1's SGs, but ds isn't a seqr_vcf dataset
+        (['other'], 'CPG1'),
+    ],
+)
+def test_a_preferred_sg_that_picks_nothing_is_warned_about(run, sheet, tmp_path, datasets, preferred):
+    rows = read_tsv(sheet)
+    if datasets == ['other']:
+        rows[0]['participant'] = rows[1]['participant'] = 'P1'
+    write_sheet(rows, str(sheet))
+    touch(dataset_vcf(tmp_path / 'results'))
+
+    result, _out, _tasks = run('--seqr_vcf', ','.join(datasets), '--seqr_preferred_sgs', preferred)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (
+        f"--seqr_preferred_sgs: [{preferred}] aren't the SGs of a participant with several in a --seqr_vcf dataset"
+        in result.stdout + result.stderr
+    )
+
+
+def test_list_params_from_a_params_file(run, sheet, tmp_path):
+    """
+    cohorts, seqr_vcf and seqr_preferred_sgs as lists in a YAML params file (commented, as in
+    production-pipelines-configuration), not comma-separated strings: each item is one ID, trimmed.
+    """
+    rows = read_tsv(sheet)
+    rows[0]['participant'] = rows[1]['participant'] = 'P1'
+    write_sheet(rows, str(sheet))
+    touch(dataset_vcf(tmp_path / 'results'))
+    params = tmp_path / 'params.yaml'
+    params.write_text(
+        'cohorts:\n  - COH1\n  - COH2\n'
+        # a stray space, as once crept into a seqr_vcf list
+        f"seqr_vcf:\n  - other\n  - '{PROJECT} '\n"
+        'seqr_preferred_sgs:\n  # P1: keep CPG2, drop CPG1\n  - CPG2\n  - CPG9\n'
+    )
+
+    result, _out, tasks = run('-params-file', str(params), inputs=())
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '--seqr_vcf names other, which has no SGs in the sample sheet' in result.stdout + result.stderr
+    assert "--seqr_preferred_sgs: [CPG9] aren't the SGs" in result.stdout + result.stderr
+    assert task_output(tmp_path, tasks, 'REHEADER_VCF', 'sg_to_participant.txt') == 'CPG2\tP1\nCPG3\tCPG3-EXT\n'
 
 
 def test_real_reheader_commands_as_rendered(run, sheet, tmp_path):
@@ -704,6 +806,6 @@ def test_real_reheader_commands_as_rendered(run, sheet, tmp_path):
     workdir = next(t for t in tasks if t['name'].startswith('REHEADER_VCF'))['hash']
     workdir = next((tmp_path / 'work').glob(f'{workdir}*'))
     assert not list(workdir.glob('*.vcf.bgz*'))
-    assert task_output(tmp_path, tasks, 'REHEADER_VCF', 'participants.txt') == (
+    assert task_output(tmp_path, tasks, 'REHEADER_VCF', 'sg_to_participant.txt') == (
         'CPG1\tCPG1-EXT\nCPG2\tCPG2-EXT\nCPG3\tCPG3-EXT\n'
     )

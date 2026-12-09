@@ -80,8 +80,8 @@ def cut_fragment(vcf: Path, region: str, out: Path) -> tuple[Path, int, bytes]:
 def compose(tmp_path: Path, regions: list[str]) -> tuple[Path, Path]:
     """Cuts a fragment per region, composes them under a dataset header, and merges their indexes.
 
-    The dataset header has an extra line, so it isn't the same size as the fragments' headers, as a dataset or seqr
-    header in the pipeline wouldn't be.
+    The dataset header has an extra line, so it isn't the same size as the fragments' headers, as a dataset header in
+    the pipeline wouldn't be.
 
     Returns:
         The composed VCF indexed by merge_tbi, and an identical copy of it indexed by tabix.

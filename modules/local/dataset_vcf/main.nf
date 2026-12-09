@@ -1,14 +1,14 @@
 include { shellHelpers } from '../shell'
 
 /*
- * A seqr_vcf dataset's plan (planDatasetVcfs() in main.nf) -> [its SG -> participant pairs, for `bcftools reheader
- * --samples`, and its participants in the VCF's sample order (plan.sgs), to check the result], each as quoted words
- * for printf.
+ * A seqr_vcf dataset's plan (planDatasetVcfs() in main.nf) -> [an SG ID -> participant ID pair for each SG in its seqr
+ * VCF, for `bcftools reheader --samples`, and those participant IDs in the VCF header's order (plan.seqr_sgs), to keep
+ * and to check the result by], each as quoted words for printf.
  */
 def participantLists(plan) {
     [
-        plan.sgs.collect { sg -> "'${sg}' '${plan.participants[sg]}'" }.join(' '),
-        plan.sgs.collect { sg -> "'${plan.participants[sg]}'" }.join(' '),
+        plan.seqr_sgs.collect { sg -> "'${sg}' '${plan.participants[sg]}'" }.join(' '),
+        plan.seqr_sgs.collect { sg -> "'${plan.participants[sg]}'" }.join(' '),
     ]
 }
 
@@ -16,7 +16,7 @@ def participantLists(plan) {
  * One chunk of a VDS's annotated fragments (its VQSR checkpoint) -> each dataset's fragments of them, in one
  * `bcftools +split` pass per annotated fragment. fragments holds each annotated fragment's position in the checkpoint
  * and its URI, in genomic order; datasets holds each dataset being split (planDatasetVcfs() in main.nf: only those
- * missing a dataset or seqr VCF), as its name, its fragment_dir, in its temp bucket, and its SGs, sorted.
+ * missing a dataset VCF), as its name, its fragment_dir, in its temp bucket, and its SGs, sorted.
  *
  * The annotated fragments are copied, one at a time, into a scratch directory on the task's disk (not the work
  * directory, which would keep them), and split there. +split writes each dataset's SGs in the groups file's order, so
@@ -31,9 +31,9 @@ def participantLists(plan) {
  * fragments are uploaded to its fragment_dir by one gcloud call, which copies them in parallel: one call per dataset,
  * not two per dataset per annotated fragment, as gcloud's start-up alone takes most of a second. fragments.tsv lists
  * every dataset fragment, empty or not: dataset, position, name, header size and data size, in bytes. Each dataset's
- * header is kept, as
- * <dataset>.header.vcf, to head its dataset and seqr VCFs. A dataset fragment's header is the one bcftools rewrites
- * from it, as the size the merged index needs is that of its compressed header blocks (bin/merge_tbi.py checks it).
+ * header is kept, as <dataset>.header.vcf, to head its dataset VCF. A dataset fragment's header is the one bcftools
+ * rewrites from it, as the size the merged index needs is that of its compressed header blocks (bin/merge_tbi.py
+ * checks it).
  */
 process SPLIT_DATASET_FRAGMENTS {
     tag "${key} chunk ${chunk}"
@@ -61,7 +61,7 @@ process SPLIT_DATASET_FRAGMENTS {
     scratch=\$(mktemp -d)
     trap 'rm -rf "\$scratch"' EXIT
 
-    # SG, kept as named, dataset: +split writes <dataset>.vcf.gz for each, its samples in this order
+    # SG ID, kept as it is, dataset: +split writes <dataset>.vcf.gz for each, its SG IDs in this order
     printf '%s\\t-\\t%s\\n' ${groups} > groups.txt
 
     positions=(${fragments.collect { fragment -> fragment[0] }.join(' ')})
@@ -123,20 +123,18 @@ process SPLIT_DATASET_FRAGMENTS {
 }
 
 /*
- * One dataset's fragments -> its dataset VCF at plan.final_output, unless it exists, and, for a seqr_vcf dataset, its
- * seqr VCF at plan.seqr_output, unless that exists. plan comes from planDatasetVcfs() in main.nf. header is the
- * dataset fragments' header (SPLIT_DATASET_FRAGMENTS), and fragments lists each dataset fragment, in genomic order, as
- * its name in plan.fragment_dir, its header size and its data size.
+ * One dataset's fragments -> its dataset VCF at plan.final_output. plan comes from planDatasetVcfs() in main.nf.
+ * header is the dataset fragments' header (SPLIT_DATASET_FRAGMENTS), and fragments lists each dataset fragment, in
+ * genomic order, as its name in plan.fragment_dir, its header size and its data size.
  *
  * No VCF is downloaded. The dataset fragments that hold any records are joined into one body by GCS compose
- * (bin/write_compose_script.py), in the dataset's temp bucket, as a compose can't cross buckets. Each VCF is then
- * composed there from its header, the body and an EOF block, and copied to the dataset's bucket. The seqr VCF's header
- * is the dataset header with each SG renamed to its participant (plan.participants).
+ * (bin/write_compose_script.py), in the dataset's temp bucket, as a compose can't cross buckets. The VCF is then
+ * composed there from its header, the body and an EOF block, and copied to the dataset's bucket.
  *
- * Each VCF's index is merged from the dataset fragments' indexes (bin/merge_tbi.py), which shifts each fragment's
+ * The VCF's index is merged from the dataset fragments' indexes (bin/merge_tbi.py), which shifts each fragment's
  * virtual offsets by where its records land in the composed VCF, so it needs the size of the header they follow.
- * The dataset VCF's index is copied first, then the VCF, so if the VCF exists it's complete and indexed; the seqr VCF
- * goes first, then its index, so if the index exists the seqr VCF is complete (planDatasetVcfs()).
+ * The index is copied first, then the VCF, so if the VCF exists it's complete and indexed (planDatasetVcfs()). A
+ * seqr_vcf dataset's seqr VCF is made from it afterwards (REHEADER_VCF).
  */
 process COMPOSE_DATASET_VCF {
     tag "${plan.name}"
@@ -151,31 +149,6 @@ process COMPOSE_DATASET_VCF {
     script:
     def parts = fragments.findAll { fragment -> fragment.data_size > 0 }
     def dir = plan.temp_dir
-    def (pairs, participants) = plan.make_seqr ? participantLists(plan) : ['', '']
-    def dataset_vcf = """
-    # the index first: if the VCF exists, it's complete and indexed
-    gcloud storage objects compose ${dir}/header.vcf.bgz ${dir}/body.vcf.bgz ${dir}/eof.bgz ${dir}/dataset.vcf.bgz
-    gcloud storage cp dataset.vcf.bgz.tbi ${plan.final_output}.tbi
-    gcloud storage cp ${dir}/dataset.vcf.bgz ${plan.final_output}
-    """
-    def seqr_header = """
-    # the dataset header, with each SG renamed to its participant
-    printf '%s\\t%s\\n' ${pairs} > participants.txt
-    printf '%s\\n' ${participants} > expected_participants.txt
-    bcftools reheader --samples participants.txt --output seqr_header.vcf ${header}
-    check_samples seqr_header.vcf expected_participants.txt \\
-        "${plan.name}: the seqr header's samples aren't the expected participants"
-    bcftools view --no-version -Oz -o seqr_header.vcf.bgz seqr_header.vcf
-    strip_eof seqr_header.vcf.bgz
-    merge_tbi.py --header_size \$(wc -c < seqr_header.vcf.bgz) --fragments fragments.tsv --output seqr.vcf.bgz.tbi
-    gcloud storage cp seqr_header.vcf.bgz ${dir}/seqr_header.vcf.bgz
-    """
-    def seqr_vcf = """
-    # the index last: if it exists, the seqr VCF is complete
-    gcloud storage objects compose ${dir}/seqr_header.vcf.bgz ${dir}/body.vcf.bgz ${dir}/eof.bgz ${dir}/seqr.vcf.bgz
-    gcloud storage cp ${dir}/seqr.vcf.bgz ${plan.seqr_output}
-    gcloud storage cp seqr.vcf.bgz.tbi ${plan.seqr_output}.tbi
-    """
     """
     ${shellHelpers()}
 
@@ -187,8 +160,8 @@ process COMPOSE_DATASET_VCF {
     fi
 
     # exactly the dataset's SGs, in order
-    printf '%s\\n' ${plan.sgs.join(' ')} > expected_samples.txt
-    check_samples ${header} expected_samples.txt "${plan.name}: the dataset fragments' samples aren't the dataset's SGs"
+    printf '%s\\n' ${plan.sgs.join(' ')} > expected_sgs.txt
+    check_header_ids ${header} expected_sgs.txt "${plan.name}: the fragments' header IDs aren't the dataset's SG IDs"
 
     # the header, compressed alone, without its EOF block, to go first in the compose; and the EOF block, to go last
     bcftools view --no-version -Oz -o header.vcf.bgz ${header}
@@ -201,7 +174,7 @@ process COMPOSE_DATASET_VCF {
     gcloud storage cp -I tbis/ < tbis.txt
     printf '%s\\t%s\\t%s\\n' ${parts.collect { fragment -> "tbis/${fragment.name}.tbi ${fragment.header_size} ${fragment.data_size}" }.join(' ')} > fragments.tsv
     merge_tbi.py --header_size \$(wc -c < header.vcf.bgz) --fragments fragments.tsv --output dataset.vcf.bgz.tbi
-    ${plan.make_seqr ? seqr_header : ''}
+
     # the body: every dataset fragment's records, in genomic order
     write_compose_script.py \\
         --manifest bodies.txt \\
@@ -209,33 +182,44 @@ process COMPOSE_DATASET_VCF {
         --temp_dir ${dir}/intermediates \\
         --script compose.sh
     bash compose.sh
-    ${plan.make_vcf ? dataset_vcf : ''}
-    ${plan.make_seqr ? seqr_vcf : ''}
+
+    # the index first: if the VCF exists, it's complete and indexed
+    gcloud storage objects compose ${dir}/header.vcf.bgz ${dir}/body.vcf.bgz ${dir}/eof.bgz ${dir}/dataset.vcf.bgz
+    gcloud storage cp dataset.vcf.bgz.tbi ${plan.final_output}.tbi
+    gcloud storage cp ${dir}/dataset.vcf.bgz ${plan.final_output}
     """
 
     stub:
-    def outputs = [plan.make_vcf ? plan.final_output : null, plan.make_seqr ? plan.seqr_output : null]
     """
-    echo "would compose ${fragments.count { fragment -> fragment.data_size > 0 }} fragments of ${plan.dataset} in ${plan.temp_dir}, to ${outputs.findAll { output -> output }.join(' and ')}"
+    echo "would compose ${fragments.count { fragment -> fragment.data_size > 0 }} fragments of ${plan.dataset} in ${plan.temp_dir}, to ${plan.final_output}"
     """
 }
 
 /*
- * A dataset's VCF -> the same VCF with each SG's sample renamed to its participant's primary external ID (from the
- * sample sheet), indexed, at plan.seqr_output. Only for the datasets in params.seqr_vcf, and only the fallback: when
- * the dataset VCF exists but its seqr VCF doesn't, and there's no VQSR checkpoint to compose the seqr VCF from
- * (COMPOSE_DATASET_VCF), as the temp bucket's lifecycle rules have removed it.
+ * A dataset's VCF -> its seqr VCF, at plan.seqr_output: the same VCF, with each SG ID in the header replaced by its
+ * participant's primary external ID (from the sample sheet), which seqr reads as the individual ID, and indexed. Only
+ * for the datasets in params.seqr_vcf missing a seqr VCF: straight after the dataset VCF is composed
+ * (COMPOSE_DATASET_VCF), or on its own, when the dataset VCF already exists. (bcftools calls the header IDs sample IDs,
+ * hence its --samples options. Here they're SG IDs going in, and participant IDs coming out.)
+ *
+ * A participant with several SGs keeps only its preferred one (params.seqr_preferred_sgs, seqrParticipants() in
+ * main.nf). reheader leaves an SG ID it isn't given a participant ID for as it is, so those SGs are then cut out, by
+ * keeping only the expected participant IDs, and only the rows where one of them has an alt allele, as the dataset VCF
+ * does for its SGs (SPLIT_DATASET_FRAGMENTS). INFO is left as computed across the whole callset (--no-update). Unlike
+ * reheader, that rewrites every record, so it's only done when an SG is left out.
  *
  * The VCF is copied into a scratch directory on the task's disk (not the work directory, which would keep it), and
  * everything there is deleted when the task ends, whether or not it succeeds. bcftools reheader only rewrites the
  * header and copies the rest of the file block by block, but it writes a new file, so the disk holds two copies.
- * The index is uploaded last: if it exists, the VCF is complete (planDatasetVcfs() in main.nf).
+ * The renamed header compresses to a different size, which moves every record, so the dataset VCF's index can't be
+ * reused: the seqr VCF is indexed afresh, which reads it in full. The index is uploaded last: if it exists, the VCF is
+ * complete (planDatasetVcfs() in main.nf).
  */
 process REHEADER_VCF {
     tag "${plan.name}"
     container params.cpg_container
-    // the VCF twice (before and after reheadering), and 20 GB to spare
-    disk { 1.GB * ((2 * file(vcf).size()).intdiv(1000000000) + 21) }
+    // the VCF twice (before and after reheadering), and 20 GB to spare. A stub run's compose writes no VCF to size
+    disk { 1.GB * ((2 * (file(vcf).exists() ? file(vcf).size() : 0)).intdiv(1000000000) + 21) }
 
     input:
     // vcf: the dataset's VCF, as a gs:// URI. Not staged: it's copied into scratch, then deleted
@@ -246,22 +230,34 @@ process REHEADER_VCF {
 
     script:
     def (pairs, expected) = participantLists(plan)
+    def subset = plan.seqr_sgs != plan.sgs
     """
     ${shellHelpers()}
 
     scratch=\$(mktemp -d)
     trap 'rm -rf "\$scratch"' EXIT
 
-    printf '%s\\t%s\\n' ${pairs} > participants.txt
-    printf '%s\\n' ${expected} > expected_samples.txt
+    # SG ID, then the participant ID that replaces it in the header
+    printf '%s\\t%s\\n' ${pairs} > sg_to_participant.txt
+    # the participant IDs the seqr VCF's header must hold, in order
+    printf '%s\\n' ${expected} > expected_participants.txt
 
     gcloud storage cp ${vcf} \$scratch/input.vcf.bgz
-    bcftools reheader --samples participants.txt --output \$scratch/seqr.vcf.bgz \$scratch/input.vcf.bgz
+    bcftools reheader --samples sg_to_participant.txt --output \$scratch/seqr.vcf.bgz \$scratch/input.vcf.bgz
     rm \$scratch/input.vcf.bgz
 
-    # every sample renamed, in the same order
-    check_samples \$scratch/seqr.vcf.bgz expected_samples.txt \\
-        "${plan.name}: the reheadered VCF's samples aren't the expected participants"
+    if ${subset}; then
+        # keep only the expected participant IDs, dropping the SGs left out (still under their SG IDs), and only the
+        # rows where a kept participant has an alt allele
+        mv \$scratch/seqr.vcf.bgz \$scratch/reheadered.vcf.bgz
+        bcftools view --no-version --no-update --samples-file expected_participants.txt --min-ac 1 \\
+            --threads ${task.cpus} -Oz -o \$scratch/seqr.vcf.bgz \$scratch/reheadered.vcf.bgz
+        rm \$scratch/reheadered.vcf.bgz
+    fi
+
+    # the header holds exactly the expected participant IDs, in order: no SG ID is left
+    check_header_ids \$scratch/seqr.vcf.bgz expected_participants.txt \\
+        "${plan.name}: the seqr VCF's header IDs aren't the expected participant IDs"
 
     bcftools index --tbi --threads ${task.cpus} \$scratch/seqr.vcf.bgz
     gcloud storage cp \$scratch/seqr.vcf.bgz ${plan.seqr_output}
@@ -269,7 +265,9 @@ process REHEADER_VCF {
     """
 
     stub:
+    def (pairs, _expected) = participantLists(plan)
     """
+    printf '%s\\t%s\\n' ${pairs} > sg_to_participant.txt
     echo "would reheader ${vcf} with participant IDs, to ${plan.seqr_output}"
     """
 }

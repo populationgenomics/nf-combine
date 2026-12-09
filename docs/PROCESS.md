@@ -1,7 +1,7 @@
 # How the nf-combine workflow runs
 
 A run takes a set of Metamist cohorts and produces two things: one combined Hail VDS, and one VQSR-filtered VCF for
-each dataset that has samples in those cohorts. Each step checks whether its output
+each dataset that has SGs in those cohorts. Each step checks whether its output
 already exists and skips the work if it does. A failed or repeated run therefore picks up where the last one stopped.
 Output locations are generated based on the combined hash of all sequencing groups, so workflow resumption is reliable.
 
@@ -95,15 +95,15 @@ it directly.
 
 This step (`bin/densify.py`):
 
-1. Converts the VDS into a regular sample-by-site matrix (a "dense" MatrixTable).
-2. Keeps only sites where at least one sample has a non-reference allele.
+1. Converts the VDS into a regular SG-by-site matrix (a "dense" MatrixTable).
+2. Keeps only sites where at least one SG has a non-reference allele.
 3. Computes GATK-style quality annotations, which VQSR needs.
 4. Splits sites with several alternate alleles into one row per allele. Each row keeps only its own allele's
    allele-specific values.
 5. Exports three sets of VCF files:
    - sites-only shards, each a complete VCF with its own header, which can be processed independently
    - sites-only shards with a single separate header, designed to be joined into one file
-   - whole fragments, which include every sample's genotypes, each with its own header. The nth whole fragment holds
+   - whole fragments, which include every SG's genotypes, each with its own header. The nth whole fragment holds
      the same sites as the nth sites-only shard.
 
 Each export writes a list of its shards or fragments (a manifest) last. Later steps use the manifests to decide how to split up
@@ -124,7 +124,7 @@ their work.
 
 This step runs on every densified VDS when `--vqsr` is set. VQSR is GATK's
 machine-learning filter. It learns what real variants look like from trusted reference sets, then scores and filters
-every site. Its result is the **VQSR checkpoint**: the annotated fragments, which hold every sample's genotypes with
+every site. Its result is the **VQSR checkpoint**: the annotated fragments, which hold every SG's genotypes with
 VQSR's filters and annotations, each a complete VCF with its own header, in
 `<temp bucket>/<seq type>/nf-combine/vqsr/<name>/annotated/` (`<output_root>/<dataset>-tmp/<seq type>/nf-combine/...`
 for local runs), and a manifest listing them in genomic order, `manifest.txt`, beside them.
@@ -133,7 +133,7 @@ for local runs), and a manifest listing them in genomic order, `manifest.txt`, b
 densifying and VQSR, and only splits the missing dataset and seqr VCFs from it. It's large, so it's left to the temp
 bucket's lifecycle rules. Once they remove it, a missing dataset VCF means densifying again.
 
-*Why there's no whole-cohort VCF:* every dataset VCF used to be cut from one VCF of every sample. For our largest
+*Why there's no whole-cohort VCF:* every dataset VCF used to be cut from one VCF of every SG. For our largest
 load (about 7,000 genomes across 25 datasets) that meant 25 passes over a multi-TB file, one after another, each on a
 VM with twice that file's size in disk. See [ADR 0001](adr/0001-dataset-vcfs-composed-from-fragments.md).
 
@@ -174,8 +174,8 @@ VM with twice that file's size in disk. See [ADR 0001](adr/0001-dataset-vcfs-com
 ## 7. One VCF per dataset (`SPLIT_DATASET_FRAGMENTS`, `COMPOSE_DATASET_VCF`)
 
 A plan is made for each dataset in the sample sheet. It covers that dataset's SGs and the output path
-`<dataset bucket>/<seq type>/joint_vcf/<name>.vcf.bgz`. Datasets whose VCF (and seqr VCF, if they get one) already
-exist are skipped. The rest are split from the VQSR checkpoint, whether this run made it or an earlier one did.
+`<dataset bucket>/<seq type>/joint_vcf/<name>.vcf.bgz`. Datasets whose VCF already exists are skipped. The rest are
+split from the VQSR checkpoint, whether this run made it or an earlier one did.
 Without `--vqsr`, no dataset VCFs are split, even from an existing VQSR checkpoint. The only VCF made is a missing
 seqr VCF beside an existing dataset VCF, by `REHEADER_VCF` (step 8).
 
@@ -204,8 +204,8 @@ seqr VCF beside an existing dataset VCF, by `REHEADER_VCF` (step 8).
    twice the chunk's annotated fragments, as each dataset repeats the INFO of every site it keeps. Plus 20 GB.
 2. **Join each dataset's VCF (`COMPOSE_DATASET_VCF`).** For each dataset, in its temp bucket, the dataset fragments
    are joined in genomic order by cloud storage's compose operation, then the dataset VCF is composed from its header,
-   that body and an end-of-file marker, and copied to the dataset's bucket. A seqr VCF (step 8) is composed the same
-   way, under a header with the samples renamed. No VCF is downloaded.
+   that body and an end-of-file marker, and copied to the dataset's bucket. No VCF is downloaded. A seqr VCF, if the
+   dataset gets one, is made from the finished dataset VCF afterwards (step 8).
    *Why the index is merged, not built:* building an index means reading the whole VCF, which can be hundreds of GB.
    Instead, `bin/merge_tbi.py` merges the dataset fragments' own indexes, shifting each one's positions by where its
    records land in the joined VCF. The result finds the same records as one built by `tabix`, though it isn't
@@ -223,23 +223,45 @@ seqr VCF beside an existing dataset VCF, by `REHEADER_VCF` (step 8).
 ## 8. seqr VCFs
 
 Only for the datasets listed in `seqr_vcf`. Each one's VCF is written a second time, beside the first, as
-`<dataset bucket>/<seq type>/joint_vcf/<name>_seqr.vcf.bgz`. It has the same rows, but each sample is named by its
-participant's primary external ID (the sample sheet's `participant` column) rather than its SG ID. Datasets whose
-seqr VCF index already exists are skipped.
+`<dataset bucket>/<seq type>/joint_vcf/<name>_seqr.vcf.bgz`. It has the same rows, but in its header each SG ID is
+replaced by the SG's participant's primary external ID (the sample sheet's `participant` column). seqr reads that as
+the individual ID. Datasets whose seqr VCF index already exists are skipped.
 
-It's normally made alongside the dataset VCF, from the same dataset fragments (step 7), under a header with the
-samples renamed, with its own merged index. That's also how it's made when the dataset VCF already exists, so long as
-the VQSR checkpoint does and `--vqsr` is on. Otherwise `REHEADER_VCF` makes it from the dataset VCF instead: the task
-copies the dataset's VCF to a scratch folder on its own disk, renames the samples with `bcftools reheader`, checks that
-every sample was renamed, indexes the result, and uploads the VCF and then its index. The scratch folder is deleted
-when the task ends, whether it succeeds or not.
+A participant can have several SGs of the run's sequencing type in one dataset, from two biological samples (blood
+and skin, say). Only one SG ID can be replaced by the participant's ID, so the SG to keep is listed in
+`seqr_preferred_sgs`, and the others are left out of the seqr VCF. They are still combined, and still in the dataset
+VCF.
+
+It's always made from the finished dataset VCF, by `REHEADER_VCF`: straight after the dataset VCF is composed (step 7),
+or on its own, when the dataset VCF already exists, with or without `--vqsr` or a VQSR checkpoint. The task copies the
+dataset's VCF to a scratch folder on its own disk, replaces the SG IDs in its header with participant IDs (`bcftools
+reheader`), cuts out any SGs left out (`bcftools view --no-update --min-ac 1`, keeping only the expected participant
+IDs), checks that the header holds exactly the expected participant IDs, in order, indexes the result, and uploads the
+VCF and then its index. bcftools calls the header IDs sample IDs, hence the `--samples` options. The scratch folder is
+deleted when the task ends, whether it succeeds or not.
+
+*Why it isn't composed like the dataset VCF:* it used to be, from the same dataset fragments under a renamed header,
+with its own merged index. That was a second route to keep right, and a seqr VCF missing beside an existing dataset VCF
+meant splitting the whole checkpoint again just to replace the header IDs. Reheadering is one simple route for every
+case. *Why it's indexed again:* the renamed header compresses to a different size, which moves every record, so the
+dataset VCF's index doesn't fit. Indexing reads the seqr VCF once in full, which is accepted for the few datasets that
+get one. *Disk:* the VCF twice, before and after reheadering, plus 20 GB.
+
+*Why the rows are cut down with the SGs:* like the dataset VCF, which only keeps the rows where one of its SGs has an
+alt allele, the seqr VCF only keeps those where one of its own does: a row whose only alt was in an SG left out is
+dropped. INFO, AC and AN included, is left as computed across the whole callset, as in the dataset VCF. Cutting out
+SGs rewrites every record, unlike reheadering, so it's only done for a dataset with an SG left out.
+*Why it isn't in the name:* which SGs are left out isn't part of `<name>_seqr.vcf.bgz`, so changing
+`seqr_preferred_sgs` doesn't remake an existing seqr VCF. Delete it first.
 
 *Why scratch, not the work directory:* anything in the work directory is kept, so a copy of every dataset VCF would
 pile up there. *Why the index goes last:* if it exists, the VCF before it is complete.
 
-*Why it's checked before combining:* a seqr VCF needs every SG in the dataset to have a participant ID, and no two
-SGs to share one, or two samples would have the same name. The run checks this as soon as the sample sheet is built,
-before any cluster starts. A dataset listed in `seqr_vcf` with no SGs in the sheet only gets a warning.
+*Why it's checked before combining:* a seqr VCF needs every SG in the dataset to have a participant ID, and every
+participant with several SGs to have exactly one of them in `seqr_preferred_sgs`, or the seqr VCF's header would hold
+the same participant ID twice. The run checks this as soon as the sample sheet is built, before any cluster starts. A
+dataset listed in `seqr_vcf` with no SGs in the sheet only gets a warning, as does an SG in `seqr_preferred_sgs` that
+picks nothing: not in the sheet, its participant's only SG, or not in a `seqr_vcf` dataset.
 
 ---
 

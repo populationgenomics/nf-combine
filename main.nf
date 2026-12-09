@@ -6,7 +6,9 @@
  * VQSR's results are copied onto the whole fragments (with genotypes): the annotated fragments, kept in the temp bucket
  * as the VQSR checkpoint. Each is split into one dataset fragment per dataset, and each dataset's fragments are joined
  * in its temp bucket into its dataset VCF, which is registered in the dataset's Metamist project. Datasets in seqr_vcf
- * also get a copy of theirs with the samples named by participant, not SG.
+ * also get a seqr VCF: a copy of theirs with each SG ID in the header replaced by its participant's external ID, which
+ * seqr reads as the individual ID. For a participant with several SGs, only its preferred one (seqr_preferred_sgs) is
+ * kept.
  */
 
 include { BUILD_SAMPLESHEET } from './modules/local/build_samplesheet'
@@ -18,21 +20,24 @@ include { SPLIT_DATASET_FRAGMENTS ; COMPOSE_DATASET_VCF ; REHEADER_VCF ; REGISTE
 /*
  * Types only: the defaults are in nextflow.config, which conf/base.config reads before this script is parsed.
  * Nextflow converts command-line values to these types (`--force false` is a Boolean), and fails the run if a
- * param without `?` has no value.
+ * param without `?` has no value. The ID lists are Objects, read by idList(): a comma-separated String on the command
+ * line, or a list from a params file (YAML or JSON) or config file. Typed String, a list would become the String
+ * '[a, b]'; typed List<String>, a command-line value would be refused.
  */
 params {
     dataset: String
     sequencing_type: String
     accessLevel: String
     arGuid: String
-    cohorts: String  // or a list, from a config file
+    cohorts: Object // a String, or a list (idList())
 
     force: Boolean
     base_vds: String?
-    refresh: String? // or a list, from a config file
+    refresh: Object? // a String, or a list (idList())
     register: Boolean
     output_root: String?
-    seqr_vcf: String? // or a list, from a config file
+    seqr_vcf: Object? // a String, or a list (idList())
+    seqr_preferred_sgs: Object? // a String, or a list (idList())
 
     // only the run's sequencing type's are needed: validateParams() checks them
     exome_combiner_intervals: String?
@@ -117,7 +122,7 @@ def datasetTempRootOf(dataset) {
 }
 
 /*
- * The VQSR checkpoint of a VDS: its annotated fragments, every sample with VQSR's filters and annotations, each a VCF
+ * The VQSR checkpoint of a VDS: its annotated fragments, every SG with VQSR's filters and annotations, each a VCF
  * with its header, in this directory, and the manifest listing them in genomic order, written last, beside them. The
  * dataset VCFs are split from them. In the temp bucket (<output_root>/<dataset>-tmp for local runs: Nextflow checks
  * the manifest exists, and can't read the bucket offline), named for the VDS, so a later run finds it. Once the
@@ -151,9 +156,11 @@ def uriOf(path) {
     (path.scheme == 'file' ? path.toString() : path.toUriString()).replaceAll('/+$', '')
 }
 
-// a list from config, or a comma/space separated string from the command line
+// a list from a params or config file, or a comma/space separated string from the command line. Each ID is trimmed,
+// so a stray space in a list item can't make it miss
 def idList(param) {
-    (param instanceof List) ? param : param.toString().tokenize(', ')
+    def ids = (param instanceof List) ? param : param.toString().tokenize(', ')
+    ids.collect { id -> id.toString().trim() }.findAll { id -> id }
 }
 
 def combinerIntervals() {
@@ -164,9 +171,14 @@ def densifyIntervals() {
     params.sequencing_type == 'exome' ? params.exome_densify_intervals : params.genome_densify_intervals
 }
 
-// the datasets whose VCF is also written with participant IDs as sample names
+// the datasets that also get a seqr VCF: their dataset VCF with the SG IDs in its header replaced by participant IDs
 def seqrDatasets() {
     params.seqr_vcf ? idList(params.seqr_vcf).unique() : []
+}
+
+// for each participant with several SGs in a seqr_vcf dataset, the one SG in its seqr VCF (seqrParticipants())
+def seqrPreferredSgs() {
+    params.seqr_preferred_sgs ? idList(params.seqr_preferred_sgs).unique() : []
 }
 
 // what the params block can't check: allowed values, and params that are needed together or not at all
@@ -193,9 +205,51 @@ def validateParams() {
 }
 
 /*
- * The sheet's participant IDs become the sample names of the seqr VCFs, so in each seqr_vcf dataset every SG needs
- * one, and no two SGs can share one. Checked before anything is combined. A seqr_vcf dataset with no SGs in the
- * sheet gets no VCF, so it's warned about.
+ * A seqr_vcf dataset's sheet rows -> the SGs in its seqr VCF, and the participant external ID (seqr's individual ID)
+ * that replaces each one's SG ID in the header. Each participant gets one SG: its only one, or, if it has several (from
+ * two biological samples, say), the one of them in seqr_preferred_sgs. The others are left out of the seqr VCF, though
+ * they're still in the dataset VCF. Returns [participants: [SG ID: participant ID] for the SGs in the seqr VCF,
+ * dropped: [SG ID: the participant's preferred SG ID] for those left out, contested: every SG of a participant with
+ * several, errors: why the SG IDs can't be replaced]. Every SG needs a participant ID, and every participant with
+ * several SGs exactly one preferred SG.
+ */
+def seqrParticipants(dataset, rows) {
+    def preferred = seqrPreferredSgs().toSet()
+    def errors = []
+    def missing = rows.findAll { row -> !row.participant }.collect { row -> row.sg_id }
+    if (missing) {
+        errors << "${dataset}: no participant ID for ${missing}"
+    }
+    def participants = [:]
+    def dropped = [:]
+    def contested = []
+    rows.findAll { row -> row.participant }.groupBy { row -> row.participant }.each { participant, shared ->
+        def sgs = shared.collect { row -> row.sg_id }.toSorted()
+        if (sgs.size() == 1) {
+            participants[sgs[0]] = participant
+            return
+        }
+        contested.addAll(sgs)
+        def chosen = sgs.findAll { sg -> sg in preferred }
+        if (chosen.size() == 1) {
+            participants[chosen[0]] = participant
+            (sgs - chosen).each { sg -> dropped[sg] = chosen[0] }
+        }
+        else if (chosen) {
+            errors << "${dataset}: participant ${participant} has several SGs in --seqr_preferred_sgs: ${chosen}"
+        }
+        else {
+            errors << "${dataset}: participant ${participant} has several SGs: ${sgs}: put one in --seqr_preferred_sgs"
+        }
+    }
+    [participants: participants, dropped: dropped, contested: contested, errors: errors]
+}
+
+/*
+ * The sheet's participant IDs replace the SG IDs in the seqr VCFs' headers, so in each seqr_vcf dataset every SG needs
+ * one, and a participant with several SGs needs one of them in seqr_preferred_sgs (seqrParticipants()). Checked before
+ * anything is combined. A seqr_vcf dataset with no SGs in the sheet gets no VCF, so it's warned about, as is each SG
+ * in seqr_preferred_sgs that picks nothing: not the SG of a participant with several in a seqr_vcf dataset.
  */
 def checkSeqrParticipants(sheet) {
     def by_dataset = sheet.splitCsv(header: true, sep: '\t').groupBy { row -> row.dataset }
@@ -203,19 +257,24 @@ def checkSeqrParticipants(sheet) {
         log.warn("--seqr_vcf names ${dataset}, which has no SGs in the sample sheet: it gets no VCF")
     }
     def errors = []
+    def contested = []
     by_dataset.subMap(seqrDatasets()).each { dataset, rows ->
-        def missing = rows.findAll { row -> !row.participant }.collect { row -> row.sg_id }
-        if (missing) {
-            errors << "${dataset}: no participant ID for ${missing}"
-        }
-        rows.findAll { row -> row.participant }.groupBy { row -> row.participant }.each { participant, shared ->
-            if (shared.size() > 1) {
-                errors << "${dataset}: participant ${participant} has several SGs: ${shared.collect { row -> row.sg_id }}"
-            }
+        def seqr = seqrParticipants(dataset, rows)
+        errors.addAll(seqr.errors)
+        contested.addAll(seqr.contested)
+        seqr.dropped.each { sg, kept ->
+            log.info("${dataset}: ${sg} is left out of the seqr VCF, as its participant's preferred SG is ${kept}")
         }
     }
+    def unused = seqrPreferredSgs() - contested
+    if (unused) {
+        log.warn(
+            "--seqr_preferred_sgs: ${unused} aren't the SGs of a participant with several in a --seqr_vcf dataset, " +
+            "so pick nothing"
+        )
+    }
     if (errors) {
-        error("Can't name the seqr VCF samples by participant:\n${errors.join('\n')}")
+        error("Can't replace the seqr VCF's SG IDs with participant IDs:\n${errors.join('\n')}")
     }
 }
 
@@ -317,8 +376,11 @@ def planVqsr(densify_plan) {
  * dataset's temp bucket, as a compose can't cross buckets, and fragment_dir is where its dataset fragments are
  * written; both are named for the VDS, and left to the bucket's lifecycle rules.
  *
- * A seqr_vcf dataset's plan also has seqr_output, beside the VCF: the same VCF, with each SG's sample renamed to
- * its participant ID (checkSeqrParticipants()). Its index is written last, so if that exists, the VCF is done.
+ * A seqr_vcf dataset's plan also has seqr_output, beside the VCF: the same VCF, with each SG ID in the header replaced
+ * by its participant ID (participants), made from the dataset VCF (REHEADER_VCF). seqr_sgs are the SGs in it: sgs,
+ * less any left out for their participant's preferred SG (seqrParticipants()). Its index is written last, so if that
+ * exists, the VCF is done.
+ * Which SGs are left out isn't part of its name: change seqr_preferred_sgs, and an existing seqr VCF isn't remade.
  *
  * make_vcf and make_seqr are what's missing, and so what's to be made: the dataset VCF, and the seqr VCF (never, for
  * a dataset without one). Everything downstream reads them, rather than working it out from done and seqr_done.
@@ -335,7 +397,7 @@ def planDatasetVcfs(sheet) {
             name: "${vds}_${dataset}",
             dataset: dataset,
             metamist_project: metamistProjectOf(dataset),
-            // sorted, as the sample order is the VCF's
+            // sorted, as the SG IDs are in this order in the VCF header
             sgs: rows.collect { row -> row.sg_id }.toSorted(),
             final_output: output,
             done: done,
@@ -347,9 +409,13 @@ def planDatasetVcfs(sheet) {
         if (dataset in seqrDatasets()) {
             def seqr_output = "${root}/${params.sequencing_type}/joint_vcf/${vds}_seqr.vcf.bgz"
             def seqr_done = file("${seqr_output}.tbi").exists()
+            def participants = seqrParticipants(dataset, rows).participants
             plan += [
                 seqr_output: seqr_output,
-                participants: rows.collectEntries { row -> [row.sg_id, row.participant] },
+                // sorted, as the seqr VCF keeps the dataset VCF's header order. sgs, less any SG left out
+                // (seqrParticipants())
+                seqr_sgs: participants.keySet().toSorted(),
+                participants: participants,
                 seqr_done: seqr_done,
                 make_seqr: !seqr_done,
             ]
@@ -360,20 +426,20 @@ def planDatasetVcfs(sheet) {
 
 /*
  * What's to be made of a dataset's plan (planDatasetVcfs()), as its route: 'done' if its VCF, and its seqr VCF if it
- * gets one, exist; else 'split' if a VQSR checkpoint will be there to split them from (planCombine(): never without
- * --vqsr); else, if its VCF exists, 'reheader', as the seqr VCF can be made from it (REHEADER_VCF); else 'none':
- * without --vqsr, there's nothing to make the dataset VCF from.
+ * gets one, exist; else, if its VCF exists, 'reheader', as only its seqr VCF is missing, and that's made from the VCF
+ * (REHEADER_VCF); else 'split' if a VQSR checkpoint will be there to split its VCF from (planCombine(): never without
+ * --vqsr), its seqr VCF then made from that; else 'none': without --vqsr, there's nothing to make the dataset VCF from.
  */
 def routeDatasetVcf(plan, from_checkpoint) {
     def route = 'none'
     if (!plan.make_vcf && !plan.make_seqr) {
         route = 'done'
     }
-    else if (from_checkpoint) {
-        route = 'split'
-    }
     else if (!plan.make_vcf) {
         route = 'reheader'
+    }
+    else if (from_checkpoint) {
+        route = 'split'
     }
     plan + [route: route]
 }
@@ -457,14 +523,13 @@ workflow {
 
     COMBINE(planned.combine, hail_lib, cluster, registration)
 
-    // a VDS is densified, whether made by this run or already there, unless its VQSR checkpoint, or every dataset's
-    // VCF of it, exists. A checkpoint is looked for first, as a seqr VCF missing beside an existing dataset VCF is
-    // made from it
+    // a VDS is densified, whether made by this run or already there, unless every dataset's VCF of it, or its VQSR
+    // checkpoint, exists. The dataset VCFs are looked for first: if they all exist, nothing is split from a checkpoint
     def vds_plans = planned.done.map { _sheet, plan -> plan }
         .mix(COMBINE.out.plan)
         .branch { plan ->
-            vqsr_checkpoint_done: plan.vqsr_checkpoint_done
             dataset_vcfs_done: plan.dataset_vcfs_done
+            vqsr_checkpoint_done: plan.vqsr_checkpoint_done
             todo: true
         }
 
@@ -526,7 +591,7 @@ workflow {
         reheader: plan.route == 'reheader'
     }
 
-    // the VQSR checkpoint's annotated fragments, in chunks, each split into every dataset missing a dataset or seqr VCF
+    // the VQSR checkpoint's annotated fragments, in chunks, each split into every dataset missing a dataset VCF
     def split_chunks = routed.split
         .groupTuple()
         .join(checkpoints)
@@ -552,7 +617,7 @@ workflow {
             [headers].flatten().collect { header -> [[vds, header.name.replaceFirst(/\.header\.vcf$/, '')], header] }
         }
 
-    // each split dataset's VCF and seqr VCF, whichever are missing
+    // each split dataset's VCF
     COMPOSE_DATASET_VCF(
         routed.split
             .map { vds, plan -> [[vds, plan.dataset], plan] }
@@ -564,11 +629,15 @@ workflow {
     // only the dataset VCFs this run made: an existing one was registered by the run that made it
     REGISTER_DATASET_VCF(
         COMPOSE_DATASET_VCF.out
-            .filter { plan -> params.register && plan.make_vcf }
+            .filter { _plan -> params.register }
             .map { plan -> [plan, plan.final_output] },
         registration,
     )
 
-    // a missing seqr VCF beside an existing dataset VCF, when there's no VQSR checkpoint to compose it from
-    REHEADER_VCF(routed.reheader.map { _vds, plan -> [plan, plan.final_output] })
+    // each missing seqr VCF, from its dataset VCF: one that already exists, or one this run has just composed
+    REHEADER_VCF(
+        routed.reheader.map { _vds, plan -> plan }
+            .mix(COMPOSE_DATASET_VCF.out.filter { plan -> plan.make_seqr })
+            .map { plan -> [plan, plan.final_output] }
+    )
 }
