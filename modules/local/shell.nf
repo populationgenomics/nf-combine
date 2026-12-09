@@ -1,6 +1,7 @@
 /*
  * bash shared by every process script that runs gcloud or bcftools in the cpg container: put ${shellHelpers()} at the
- * top of the script. It unsets CLOUDSDK_PYTHON, and defines:
+ * top of the script. It unsets CLOUDSDK_PYTHON, turns off gcloud's parallel composite uploads at standard access
+ * (params.accessLevel), and defines:
  *
  * - strip_eof FILE: cuts the BGZF EOF block off the end of FILE, after checking it's there. bcftools ends every
  *   bgzipped file with one, and htsjdk (GATK) reads one in the middle of a file as the end of the file, so it's cut
@@ -12,10 +13,16 @@
  *   columns, SG or participant IDs) are EXPECTED's lines, in order.
  */
 def shellHelpers() {
+    // standard access can't use parallel composite uploads; full and test can. An env var, as gcloud reads every
+    // property from one, so it costs no gcloud start-up and leaves gcloud's config alone
+    def compositeUploads = params.accessLevel == 'standard'
+        ? '\n    export CLOUDSDK_STORAGE_PARALLEL_COMPOSITE_UPLOAD_ENABLED=False\n'
+        : ''
     '''
     # something in the Google Batch runtime sets CLOUDSDK_PYTHON=/usr/bin/python3, absent in this image; let gcloud
     # find its own
     unset CLOUDSDK_PYTHON
+''' + compositeUploads + '''
 
     bgzf_eof=1f8b08040000000000ff0600424302001b0003000000000000000000
     bgzf_eof_size=28
