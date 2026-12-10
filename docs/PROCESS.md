@@ -199,8 +199,10 @@ seqr VCF beside an existing dataset VCF, by `REHEADER_VCF` (step 8).
    genotypes are half-missing, such as `./1`.
    *Why the counts aren't recalculated:* AC, AN and the rest are left as computed across the whole callset. Because
    each row holds a single alternate allele, a row is simply kept or dropped, and no allele trimming is needed.
-   *Disk:* the task splits one annotated fragment at a time, so it needs the largest annotated fragment in its chunk,
-   4 times over, for that; and it keeps the whole chunk's dataset fragments until they're uploaded, allowed for as
+   *Why one split per CPU:* `+split` has no threads option, so the task runs one `+split` per CPU, each on its own
+   annotated fragment, and one's download overlaps the others' splitting.
+   *Disk:* the task splits one annotated fragment per CPU at a time, so it needs the largest annotated fragment in its
+   chunk, 4 times over per CPU, for those; and it keeps the whole chunk's dataset fragments until they're uploaded, allowed for as
    twice the chunk's annotated fragments, as each dataset repeats the INFO of every site it keeps. Plus 20 GB.
 2. **Join each dataset's VCF (`COMPOSE_DATASET_VCF`).** For each dataset, in its temp bucket, the dataset fragments
    are joined in genomic order by cloud storage's compose operation, then the dataset VCF is composed from its header,
