@@ -54,14 +54,14 @@ query BuildCombineSamplesheet($project: String!, $cohorts: [String!]!) {
                     externalIds
                 }
             }
-            analyses(type: {eq: "gvcf"}, active: {eq: true}) {
+            analyses(type: {eq: "gvcf"}, status: {eq: COMPLETED}, active: {eq: true}) {
                 id
                 outputs
             }
         }
     }
     project(name: $project) {
-        analyses(type: {eq: "vds"}, active: {eq: true}) {
+        analyses(type: {eq: "vds"}, status: {eq: COMPLETED}, active: {eq: true}) {
             id
             outputs
             meta
