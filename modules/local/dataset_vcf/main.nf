@@ -18,8 +18,9 @@ def participantLists(plan) {
  * and its URI, in genomic order; datasets holds each dataset being split (planDatasetVcfs() in main.nf: only those
  * missing a dataset VCF), as its name, its fragment_dir, in its temp bucket, and its SGs, sorted.
  *
- * The annotated fragments are copied, one at a time, into a scratch directory on the task's disk (not the work
- * directory, which would keep them), and split there. +split writes each dataset's SGs in the groups file's order, so
+ * The annotated fragments are split task.cpus at a time, each by its own background worker, as +split has no threads
+ * option: each is copied into its own directory in a scratch directory on the task's disk (not the work directory,
+ * which would keep them), and split there. +split writes each dataset's SGs in the groups file's order, so
  * in plan.sgs' order, and keeps only the rows where one of them has an alt allele: `GT~"1"` on split data matches
  * `view --min-ac 1`, where `GT="alt"` would drop rows whose only alt-carrying genotypes are half-missing (`./1`).
  * Every INFO field, AC and AN included, is left as computed across the whole callset, and each row holds a single
@@ -38,12 +39,12 @@ def participantLists(plan) {
 process SPLIT_DATASET_FRAGMENTS {
     tag "${key} chunk ${chunk}"
     container params.cpg_container
-    // one annotated fragment at a time, so the largest one in the chunk, 4 times over for it, its dataset fragments
-    // and their headroom; the whole chunk's staged dataset fragments, twice its annotated fragments, as each dataset
-    // repeats the INFO of every row it keeps; and 20 GB to spare
+    // task.cpus annotated fragments at a time, so the largest one in the chunk, 4 times over per worker, for it, its
+    // dataset fragments and their headroom; the whole chunk's staged dataset fragments, twice its annotated fragments,
+    // as each dataset repeats the INFO of every row it keeps; and 20 GB to spare
     disk {
         def sizes = fragments.collect { fragment -> file(fragment[1]).size() }
-        1.GB * ((4 * sizes.max() + 2 * sizes.sum()).intdiv(1000000000) + 21)
+        1.GB * ((4 * task.cpus * sizes.max() + 2 * sizes.sum()).intdiv(1000000000) + 21)
     }
 
     input:
@@ -59,7 +60,8 @@ process SPLIT_DATASET_FRAGMENTS {
     ${shellHelpers()}
 
     scratch=\$(mktemp -d)
-    trap 'rm -rf "\$scratch"' EXIT
+    # stop any workers still running (one failed) before their scratch goes
+    trap 'kill \$(jobs -p) 2>/dev/null || true; wait; rm -rf "\$scratch"' EXIT
 
     # SG ID, kept as it is, dataset: +split writes <dataset>.vcf.gz for each, its SG IDs in this order
     printf '%s\\t-\\t%s\\n' ${groups} > groups.txt
@@ -73,18 +75,25 @@ process SPLIT_DATASET_FRAGMENTS {
         mkdir -p \$scratch/stage/\$dataset
     done
 
-    : > fragments.tsv
-    for i in \${!uris[@]}; do
-        name=\$(basename \${uris[i]} .annotated.vcf.bgz).vcf.bgz
-        gcloud storage cp \${uris[i]} \$scratch/annotated.vcf.bgz
-        bcftools +split -G groups.txt -i 'GT~"1"' -Oz -W=tbi -o \$scratch/split \$scratch/annotated.vcf.bgz
-        rm \$scratch/annotated.vcf.bgz
+    mkdir \$scratch/rows
 
+    # annotated fragment i -> each dataset's fragment of it, staged, and their rows in \$scratch/rows/<i>.tsv. Its own
+    # work directory, so the workers never share a file
+    split_fragment() {
+        local i=\$1
+        local work=\$scratch/work/\$i
+        local name=\$(basename \${uris[i]} .annotated.vcf.bgz).vcf.bgz
+        mkdir -p \$work
+        gcloud storage cp \${uris[i]} \$work/annotated.vcf.bgz
+        bcftools +split -G groups.txt -i 'GT~"1"' -Oz -W=tbi -o \$work/split \$work/annotated.vcf.bgz
+        rm \$work/annotated.vcf.bgz
+
+        local j dataset vcf header_size data_size
         for j in \${!datasets[@]}; do
             dataset=\${datasets[j]}
-            vcf=\$scratch/split/\$dataset.vcf.gz
-            # every dataset fragment of a dataset has the same header
-            if [[ ! -e \$dataset.header.vcf ]]; then
+            vcf=\$work/split/\$dataset.vcf.gz
+            # every dataset fragment of a dataset has the same header, so the chunk's first fragment writes it
+            if (( i == 0 )); then
                 bcftools view --no-version -h \$vcf > \$dataset.header.vcf
             fi
             # its compressed header blocks: the same header, compressed alone, without its EOF block
@@ -96,9 +105,32 @@ process SPLIT_DATASET_FRAGMENTS {
                 mv \$vcf.tbi \$scratch/stage/\$dataset/\$name.tbi
             fi
             rm -f \$vcf \$vcf.tbi
-            printf '%s\\t%s\\t%s\\t%s\\t%s\\n' \$dataset \${positions[i]} \$name \$header_size \$data_size >> fragments.tsv
+            printf '%s\\t%s\\t%s\\t%s\\t%s\\n' \$dataset \${positions[i]} \$name \$header_size \$data_size >> \$scratch/rows/\$i.tsv
         done
-        rm -r \$scratch/split
+        rm -r \$work
+    }
+
+    # ${task.cpus} annotated fragments at a time: +split is single-threaded, so each worker keeps a core busy, and one
+    # worker's download overlaps the others' splits. Each new worker waits for the oldest, not the first to finish, as
+    # wait -n isn't in bash 3 (macOS, where the tests run): the fragments are much of a size. A failed worker fails
+    # its wait, and so the task
+    pids=()
+    for i in \${!uris[@]}; do
+        if (( \${#pids[@]} >= ${task.cpus} )); then
+            wait \${pids[0]}
+            pids=("\${pids[@]:1}")
+        fi
+        split_fragment \$i &
+        pids+=(\$!)
+    done
+    for pid in \${pids[@]}; do
+        wait \$pid
+    done
+
+    # in the chunk's order, though the dataset VCFs sort them by position
+    : > fragments.tsv
+    for i in \${!uris[@]}; do
+        cat \$scratch/rows/\$i.tsv >> fragments.tsv
     done
 
     # each dataset's staged fragments and indexes, in one call per dataset; none, if no fragment held any records
