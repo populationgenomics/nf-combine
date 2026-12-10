@@ -41,10 +41,14 @@ process SPLIT_DATASET_FRAGMENTS {
     container params.cpg_container
     // task.cpus annotated fragments at a time, so the largest one in the chunk, 4 times over per worker, for it, its
     // dataset fragments and their headroom; the whole chunk's staged dataset fragments, twice its annotated fragments,
-    // as each dataset repeats the INFO of every row it keeps; and 20 GB to spare
+    // as each dataset repeats the INFO of every row it keeps; and 20 GB to spare. Hyperdisk, as N4 machines (base.config)
+    // take no persistent disk
     disk {
         def sizes = fragments.collect { fragment -> file(fragment[1]).size() }
-        1.GB * ((4 * task.cpus * sizes.max() + 2 * sizes.sum()).intdiv(1000000000) + 21)
+        [
+            request: 1.GB * ((4 * task.cpus * sizes.max() + 2 * sizes.sum()).intdiv(1000000000) + 21),
+            type: 'hyperdisk-balanced',
+        ]
     }
 
     input:
