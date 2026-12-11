@@ -12,7 +12,8 @@ CLUSTER_ARGS = [
     '--cluster-name', 'densify-x', '--region', 'r', '--project', 'p', '--staging-bucket', 'gs://s',
     '--temp-bucket', 'gs://t', '--master-type', 'm', '--worker-type', 'w', '--num-workers', '2',
     '--num-secondary-workers', '0', '--max-age', '60', '--max-idle', '60', '--boot-disk-size', '100',
-    '--num-local-ssds', '0', '--service-account', 'sa', '--script', 'densify.py',
+    '--boot-disk-type', 'hyperdisk-balanced', '--num-local-ssds', '0', '--service-account', 'sa',
+    '--script', 'densify.py',
 ]  # fmt: skip
 
 
