@@ -88,7 +88,7 @@ process SPLIT_DATASET_FRAGMENTS {
         local work=\$scratch/work/\$i
         local name=\$(basename \${uris[i]} .annotated.vcf.bgz).vcf.bgz
         mkdir -p \$work
-        gcloud storage cp \${uris[i]} \$work/annotated.vcf.bgz
+        retry gcloud storage cp \${uris[i]} \$work/annotated.vcf.bgz
         bcftools +split -G groups.txt -i 'GT~"1"' -Oz -W=tbi -o \$work/split \$work/annotated.vcf.bgz
         rm \$work/annotated.vcf.bgz
 
@@ -114,21 +114,28 @@ process SPLIT_DATASET_FRAGMENTS {
         rm -r \$work
     }
 
+    # one gcloud call, alone, before the workers' parallel ones: on a fresh VM, one of ${task.cpus} gcloud calls
+    # starting at once has failed with "You do not currently have an active account selected", while the others
+    # authenticated. This one sets up gcloud's config and credentials first, and the workers' cps retry regardless
+    retry gcloud storage ls \${uris[0]} > /dev/null
+
     # ${task.cpus} annotated fragments at a time: +split is single-threaded, so each worker keeps a core busy, and one
-    # worker's download overlaps the others' splits. Each new worker waits for the oldest, not the first to finish, as
-    # wait -n isn't in bash 3 (macOS, where the tests run): the fragments are much of a size. A failed worker fails
-    # its wait, and so the task
-    pids=()
+    # worker's download overlaps the others' splits. Each new worker starts once any running one finishes: wait -n
+    # returns as the first does (or at once, for one already finished), with its status, so a failed worker fails the
+    # task as it fails, and the EXIT trap kills the rest. wait -n needs bash 4.3: not macOS' bash 3, so the real split
+    # test skips there
+    running=0
     for i in \${!uris[@]}; do
-        if (( \${#pids[@]} >= ${task.cpus} )); then
-            wait \${pids[0]}
-            pids=("\${pids[@]:1}")
+        if (( running >= ${task.cpus} )); then
+            wait -n
+            running=\$(( running - 1 ))
         fi
         split_fragment \$i &
-        pids+=(\$!)
+        running=\$(( running + 1 ))
     done
-    for pid in \${pids[@]}; do
-        wait \$pid
+    while (( running > 0 )); do
+        wait -n
+        running=\$(( running - 1 ))
     done
 
     # in the chunk's order, though the dataset VCFs sort them by position

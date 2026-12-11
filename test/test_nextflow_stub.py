@@ -517,6 +517,12 @@ def write_callset(path: Path, samples: list[str]) -> None:
     path.write_text('\n'.join(lines) + '\n')
 
 
+def has_wait_n() -> bool:
+    """Whether /bin/bash, the processes' shell (conf/base.config), has `wait -n` (bash 4.3+): macOS' bash 3 doesn't."""
+    probe = subprocess.run(['/bin/bash', '-c', 'sleep 0 & wait -n'], capture_output=True, check=False)
+    return probe.returncode == 0
+
+
 GCLOUD_FAKE = r"""
 echo "$(basename "$0") $*" >> calls.log
 # gcloud storage, on local paths: cp (from stdin with -, or a list on stdin with -I) and objects compose
@@ -542,6 +548,7 @@ fi
 @pytest.mark.skipif(
     any(shutil.which(tool) is None for tool in ('bcftools', 'tabix')), reason='bcftools or tabix not installed'
 )
+@pytest.mark.skipif(not has_wait_n(), reason='/bin/bash has no wait -n (bash 4.3+), which SPLIT_DATASET_FRAGMENTS uses')
 @pytest.mark.parametrize('preferred', [None, 'CPG2'])
 def test_real_split_and_compose(run, sheet, tmp_path, preferred):  # noqa: PLR0915
     """
