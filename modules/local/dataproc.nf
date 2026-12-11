@@ -18,6 +18,7 @@ def clusterArgs(cluster) {
         "--max-age ${cluster.max_age}",
         "--max-idle ${cluster.max_idle}",
         "--boot-disk-size ${cluster.boot_disk_size_gb}",
+        "--boot-disk-type ${cluster.boot_disk_type}",
         "--num-local-ssds ${cluster.num_local_ssds}",
         "--hail-version ${cluster.hail_version}",
         "--service-account ${cluster.service_account}",

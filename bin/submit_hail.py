@@ -122,6 +122,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument('--max-age', type=int, required=True, help='Cluster auto-delete TTL (seconds)')
     parser.add_argument('--max-idle', type=int, required=True, help='Cluster idle-delete TTL (seconds)')
     parser.add_argument('--boot-disk-size', type=int, required=True, help='Per-node boot disk (GB)')
+    parser.add_argument('--boot-disk-type', required=True, help='Per-node boot disk type, e.g. hyperdisk-balanced')
     parser.add_argument('--num-local-ssds', type=int, required=True, help='Local SSDs per node, for shuffle')
     parser.add_argument('--service-account', required=True, help='Identity the cluster VMs run as')
 
@@ -168,6 +169,7 @@ def run_on_cluster(args: argparse.Namespace, hail_args: list[str]) -> dict:
         max_age_seconds=args.max_age,
         max_idle_seconds=args.max_idle,
         boot_disk_size_gb=args.boot_disk_size,
+        boot_disk_type=args.boot_disk_type,
         preemptible_workers=args.preemptible_secondary_workers,
         num_local_ssds=args.num_local_ssds,
         service_account=args.service_account,

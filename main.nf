@@ -58,6 +58,7 @@ params {
     dataproc_num_secondary_workers: Integer
     preemptible_secondary_workers: Boolean
     dataproc_boot_disk_size_gb: Integer
+    dataproc_boot_disk_type: String
     dataproc_num_local_ssds: Integer
     dataproc_max_age: Integer
     dataproc_max_idle: Integer
@@ -503,6 +504,7 @@ workflow {
         num_secondary_workers: params.dataproc_num_secondary_workers,
         preemptible_secondary_workers: params.preemptible_secondary_workers,
         boot_disk_size_gb: params.dataproc_boot_disk_size_gb,
+        boot_disk_type: params.dataproc_boot_disk_type,
         num_local_ssds: params.dataproc_num_local_ssds,
         max_age: params.dataproc_max_age,
         max_idle: params.dataproc_max_idle,
