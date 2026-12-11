@@ -214,6 +214,36 @@ def drop_unsplit_entries(mt: hl.MatrixTable) -> hl.MatrixTable:
     return mt.drop(*[field for field in UNSPLIT_ENTRY_FIELDS if field in mt.entry])
 
 
+def drop_duplicate_samples(mt: hl.MatrixTable) -> hl.MatrixTable:
+    """Drops repeated sample columns, keeping the first column for each sample ID.
+
+    A stopgap until duplicate SGs are caught before the combiner. Only the columns are dropped: row annotations
+    computed from the dense MT (INFO AC, AN, AF, DP, AS_* ...) still count the duplicate copies.
+
+    Args:
+        mt: The dense MT, keyed by s.
+
+    Returns:
+        The MT, with one column per sample ID.
+    """
+    first_index: dict[str, int] = {}
+    drop_indices: list[int] = []
+    for index, sample_id in enumerate(mt.s.collect()):
+        if sample_id in first_index:
+            drop_indices.append(index)
+        else:
+            first_index[sample_id] = index
+
+    if not drop_indices:
+        return mt
+
+    logger.warning(f'Dropping {len(drop_indices)} duplicate sample columns, at column indices {drop_indices}')
+    mt = mt.add_col_index('_col_index')
+    drop_set = hl.literal(set(drop_indices), dtype=hl.tset(mt._col_index.dtype))
+    mt = mt.filter_cols(~drop_set.contains(mt._col_index))
+    return mt.drop('_col_index')
+
+
 def export_vcf_shards(
     sites: hl.Table | hl.MatrixTable,
     out_dir: str,
@@ -259,7 +289,7 @@ def main() -> None:
         annotate_and_split(mt).write(args.out, overwrite=True)
 
     # the whole fragments, with genotypes
-    whole_vcf = hl.read_matrix_table(args.out)
+    whole_vcf = drop_duplicate_samples(hl.read_matrix_table(args.out))
     export_vcf_shards(
         drop_unsplit_entries(whole_vcf),
         args.whole_fragments,
